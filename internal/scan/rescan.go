@@ -50,6 +50,8 @@ func Rescan(ctx context.Context, t *Tree, changes []Change, p *Progress) error {
 	s := newScanner(ctx, p, uint64(info.Sys().(*syscall.Stat_t).Dev), t)
 	t.links.fresh = map[uint64]uint32{}
 	defer func() { t.links.fresh = nil }()
+	t.details.begin()
+	defer t.details.end()
 	lookups := make(directoryLookups)
 	dirs := s.updateFiles(root, changes, lookups)
 
@@ -113,12 +115,17 @@ func Rescan(ctx context.Context, t *Tree, changes []Change, p *Progress) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	t.links.adopt(ctx, root, s.dev)
+	t.links.adopt(ctx, root, s.dev, t.details)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	t.links.recount(ctx)
 	t.links.settle()
-	return nil
+	if p.Changed.Load() {
+		t.refreshClones(ctx)
+		t.settleFree()
+	}
+	return ctx.Err()
 }
 
 // updateFiles applies precise size changes before any directory listings
@@ -198,7 +205,7 @@ func (s *scanner) updateFile(n *Node, path string) bool {
 		return false
 	}
 	// No listing workers are active yet.
-	if _, linked := s.links.byNode[n]; linked {
+	if n.files.Load() != 0 { // shares data with others: read the directory again
 		return false
 	}
 	size, ok := regularFileSize(path, s.dev)
@@ -355,6 +362,7 @@ func (lookups directoryLookups) find(n *Node, path string) (node *Node, exact bo
 func (s *scanner) reset(n *Node) {
 	s.links.drop(n)
 	s.unreadable.drop(n)
+	s.details.drop(n)
 	size, files := n.Size(), int64(n.Files())
 	n.children.Store(nil)
 	n.addUp(-size, -files)
@@ -369,6 +377,7 @@ func (s *scanner) relist(dir *Node, path string, a *arena) []job {
 			old[c.Name] = c
 		} else {
 			s.links.drop(c) // files are always replaced
+			s.details.drop(c)
 		}
 	}
 
@@ -396,6 +405,7 @@ func (s *scanner) relist(dir *Node, path string, a *arena) []job {
 			return
 		}
 		files++
+		a.details.set(s.details, child, &e)
 		if e.nlink > 1 && !s.links.add(e.ino, e.size, e.nlink, child) {
 			return
 		}
@@ -408,6 +418,7 @@ func (s *scanner) relist(dir *Node, path string, a *arena) []job {
 	for _, gone := range old {
 		s.links.drop(gone)
 		s.unreadable.drop(gone)
+		s.details.drop(gone)
 	}
 
 	delta := bytes + keptBytes - dir.Size()

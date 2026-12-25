@@ -10,7 +10,6 @@ import (
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
-	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
@@ -45,9 +44,9 @@ type result struct {
 type request struct {
 	view   string
 	search string // takes precedence over view
-	root   string
-	dir    *scan.Node
-	day    time.Time // to compare with, in viewChanges
+	tree   *scan.Tree
+	dir    *scan.Node // in tree
+	day    time.Time  // to compare with, in viewChanges
 	past   *scan.Past
 }
 
@@ -56,6 +55,7 @@ type views struct {
 	search  *widget.Entry
 	view    *widget.Select
 	day     *widget.Select  // only in viewChanges
+	byFree  *widget.Check   // only in viewContents
 	days    []time.Time     // options of day
 	side    *fyne.Container // holds all of these
 	list    *widget.List
@@ -81,6 +81,11 @@ func (u *ui) buildViews() fyne.CanvasObject {
 	v.day = widget.NewSelect(nil, nil)
 	v.day.OnChanged = func(string) { u.showResults() }
 	v.day.Hide()
+	v.byFree = widget.NewCheck("Medir por lo que se libera", func(bool) {
+		if u.current != nil {
+			u.refreshView()
+		}
+	})
 
 	v.list = widget.NewList(func() int { return len(v.results) }, u.newResultRow, u.updateResultRow)
 	v.list.Hide()
@@ -91,7 +96,7 @@ func (u *ui) buildViews() fyne.CanvasObject {
 	v.trash = widget.NewButtonWithIcon("", theme.DeleteIcon(), func() { u.confirmTrash(u.markedNodes()...) })
 	v.trash.Hide()
 
-	top := container.NewVBox(v.search, v.view, v.day)
+	top := container.NewVBox(v.search, v.view, v.day, v.byFree)
 	v.side = container.NewBorder(top, v.trash, nil, nil, container.NewStack(u.list, v.list, container.NewVBox(v.hint)))
 	return v.side
 }
@@ -107,6 +112,7 @@ func (u *ui) showResults() {
 	search := strings.TrimSpace(v.search.Text)
 	view := v.view.Selected
 	setVisible(v.day, view == viewChanges && search == "")
+	setVisible(v.byFree, view == viewContents && search == "")
 	if view == viewContents && search == "" {
 		v.results = nil
 		clear(v.marked)
@@ -127,14 +133,14 @@ func (u *ui) showResults() {
 		u.setResults(nil, hint)
 		return
 	}
-	req := request{view: view, search: search, root: u.rootNode.Root.Name, dir: u.current}
+	req := request{view: view, search: search, tree: u.rootNode, dir: u.current}
 	if v.day.Visible() {
 		if !u.updateDays() {
 			u.setResults(nil, "Todavía no hay un escaneo anterior con el que comparar.")
 			return
 		}
 		req.day = v.days[v.day.SelectedIndex()]
-		if v.past != nil && v.past.Root == req.root && v.pastDay.Equal(req.day) {
+		if v.past != nil && v.past.Root == req.tree.Root.Name && v.pastDay.Equal(req.day) {
 			req.past = v.past
 		}
 	}
@@ -225,6 +231,9 @@ func (r request) run(ctx context.Context) (results []result, past *scan.Past, hi
 				heading.group = append(heading.group, e.Node)
 				folders = append(folders, r.entry(e))
 			}
+			if free := r.tree.FreeTogether(heading.group...); worthTelling(g.Size, free) {
+				heading.detail = "Libera " + humanSize(free) + " · " + heading.detail
+			}
 			results = append(append(results, heading), folders...)
 		}
 		return results, nil, "No hay carpetas regenerables aquí."
@@ -232,7 +241,7 @@ func (r request) run(ctx context.Context) (results []result, past *scan.Past, hi
 		past = r.past
 		if past == nil {
 			var err error
-			if past, err = loadPast(r.root, r.day); err != nil {
+			if past, err = loadPast(r.tree.Root.Name, r.day); err != nil {
 				return nil, nil, "No se pudo leer el escaneo de ese día."
 			}
 		}
@@ -244,6 +253,9 @@ func (r request) entry(e scan.SizedNode) result {
 	where := strings.TrimPrefix(strings.TrimPrefix(e.Node.Parent.Path(), r.dir.Path()), "/")
 	if where == "" {
 		where = "En esta carpeta"
+	}
+	if free, differs := freedFrom(r.tree, e.Node); differs {
+		where = "Libera " + humanSize(free) + " · " + where
 	}
 	return result{node: e.Node, name: e.Node.Name, detail: where, value: humanSize(e.Size), isDir: e.Node.IsDir}
 }
@@ -361,34 +373,24 @@ func (u *ui) updateMarked() {
 	for _, n := range nodes {
 		size += n.Size()
 	}
-	v.trash.SetText(fmt.Sprintf("Mover %s… (%s)", plural(len(nodes), "carpeta", "carpetas"), humanSize(size)))
+	figure := humanSize(size)
+	if free := u.rootNode.FreeTogether(nodes...); worthTelling(size, free) {
+		figure = "libera " + humanSize(free)
+	}
+	v.trash.SetText(fmt.Sprintf("Mover %s… (%s)", plural(len(nodes), "carpeta", "carpetas"), figure))
 	v.trash.Enable()
 }
 
-// resultRow is a row of two lines, with a checkbox in viewRegen.
+// resultRow is a row of the other views, with a checkbox in viewRegen.
 type resultRow struct {
 	row
-	check        *widget.Check
-	icon         *widget.Icon
-	name, detail *widget.Label
-	value        *widget.Label
-	result       result
+	check  *widget.Check
+	result result
 }
 
 func (u *ui) newResultRow() fyne.CanvasObject {
-	r := &resultRow{
-		check:  widget.NewCheck("", nil),
-		icon:   widget.NewIcon(theme.FileIcon()),
-		name:   widget.NewLabel(""),
-		detail: widget.NewLabel(""),
-		value:  widget.NewLabel(""),
-	}
-	r.name.Truncation = fyne.TextTruncateEllipsis
-	r.detail.Truncation = fyne.TextTruncateEllipsis
-	r.detail.SizeName = theme.SizeNameCaptionText
-	r.value.Alignment = fyne.TextAlignTrailing
-	text := container.New(layout.NewCustomPaddedVBoxLayout(-2*theme.InnerPadding()), r.name, r.detail)
-	r.content = container.NewBorder(nil, nil, container.NewHBox(r.check, r.icon), r.value, text)
+	r := &resultRow{check: widget.NewCheck("", nil)}
+	r.build(r.check, nil)
 	r.onOpen = func(*scan.Node) { u.openResult(r.result) }
 	r.onMenu = u.showMenu
 	r.ExtendBaseWidget(r)
@@ -409,11 +411,7 @@ func (u *ui) updateResultRow(id widget.ListItemID, o fyne.CanvasObject) {
 	r.check.OnChanged = func(on bool) { u.mark(res, on) }
 	setVisible(r.check, u.views.trash.Visible())
 	setVisible(r.icon, !heading)
-	if res.isDir {
-		r.icon.SetResource(theme.FolderIcon())
-	} else {
-		r.icon.SetResource(theme.FileIcon())
-	}
+	r.setIcon(res.isDir)
 	r.name.TextStyle.Bold = heading
 	r.value.TextStyle.Bold = heading
 	r.name.SetText(res.name)
@@ -438,17 +436,17 @@ func (u *ui) moveToTrash(nodes []*scan.Node) {
 		for i, p := range paths {
 			errs[i] = u.trashPath(p)
 		}
+		var size int64
+		var moved []*scan.Node
+		for i, n := range nodes {
+			if errs[i] == nil {
+				size += n.Size()
+				moved = append(moved, n)
+			}
+		}
+		tree.Remove(moved...)
 		fyne.Do(func() {
 			busy.Hide()
-			var size int64
-			var moved []*scan.Node
-			for i, n := range nodes {
-				if errs[i] == nil {
-					size += n.Size()
-					moved = append(moved, n)
-					tree.Remove(n)
-				}
-			}
 			if len(moved) > 0 {
 				what := fmt.Sprintf("«%s» movido", moved[0].Name)
 				if len(moved) > 1 {

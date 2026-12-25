@@ -15,6 +15,7 @@ import (
 	"fyne.io/fyne/v2/app"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
@@ -100,6 +101,7 @@ func (u *ui) build() fyne.CanvasObject {
 	u.list = widget.NewList(u.rowCount, func() fyne.CanvasObject { return newRow(u.open, u.showMenu) }, u.updateRow)
 
 	u.tree = NewTreemap()
+	u.tree.Entries = u.entries
 	u.tree.OnOpen = u.navigate
 	u.tree.OnHover = u.hover
 	u.tree.OnMenu = u.showMenu
@@ -272,12 +274,15 @@ func (u *ui) scan(dir string, full bool) {
 			if !plan.full() {
 				how = fmt.Sprintf("actualizado en %.2fs (%d rutas cambiadas)", elapsed.Seconds(), len(plan.changes))
 			}
-			u.summary = fmt.Sprintf("%d archivos · %s · %s · %d sin acceso",
-				tree.Root.Files(), humanSize(tree.Root.Size()), how, tree.Errors())
+			size := humanSize(tree.Root.Size())
+			if real, differs := freedFrom(tree, tree.Root); differs {
+				size += fmt.Sprintf(" (%s reales)", humanSize(real))
+			}
+			u.summary = fmt.Sprintf("%d archivos · %s · %s · %d sin acceso", tree.Root.Files(), size, how, tree.Errors())
 			u.status.SetText(u.summary)
 			if u.current == nil || !inTree(u.current, tree) {
 				u.navigate(tree.Root)
-			} else if treeChanged {
+			} else {
 				u.refreshView() // keep wherever the user browsed to
 			}
 			u.showResults()
@@ -349,7 +354,7 @@ func (u *ui) navigate(n *scan.Node) {
 
 // refreshView re-reads the current node, which grows while a scan runs.
 func (u *ui) refreshView() {
-	u.items, u.total = u.current.SortedEntries()
+	u.items, u.total = u.entries(u.current)
 	u.list.Refresh()
 	u.tree.SetNode(u.current, u.items, u.total)
 }
@@ -359,7 +364,11 @@ func (u *ui) hover(n *scan.Node) {
 		u.status.SetText(u.summary)
 		return
 	}
-	u.status.SetText(fmt.Sprintf("%s · %s · %d archivos", n.Path(), humanSize(n.Size()), n.Files()))
+	size := humanSize(n.Size())
+	if free, differs := u.freed(n); differs {
+		size += ", libera " + humanSize(free)
+	}
+	u.status.SetText(fmt.Sprintf("%s · %s · %d archivos", n.Path(), size, n.Files()))
 }
 
 // showMenu offers what can be done with n, at pos on the window's canvas.
@@ -518,6 +527,10 @@ type row struct {
 	node    *scan.Node
 	onOpen  func(*scan.Node)
 	onMenu  func(*scan.Node, fyne.Position)
+
+	icon         *widget.Icon
+	name, detail *widget.Label // detail is a second, smaller line
+	value        *widget.Label
 }
 
 func (r *row) CreateRenderer() fyne.WidgetRenderer {
@@ -536,15 +549,42 @@ func (r *row) TappedSecondary(ev *fyne.PointEvent) {
 	}
 }
 
+// build lays the row out between two other objects, which may be nil.
+func (r *row) build(left, right fyne.CanvasObject) {
+	r.icon = widget.NewIcon(theme.FileIcon())
+	r.name = widget.NewLabel("")
+	r.name.Truncation = fyne.TextTruncateEllipsis
+	r.detail = widget.NewLabel("")
+	r.detail.Truncation = fyne.TextTruncateEllipsis
+	r.detail.SizeName = theme.SizeNameCaptionText
+	r.value = widget.NewLabel("")
+	r.value.Alignment = fyne.TextAlignTrailing
+	ends := func(objs ...fyne.CanvasObject) fyne.CanvasObject {
+		return container.NewHBox(slices.DeleteFunc(objs, func(o fyne.CanvasObject) bool { return o == nil })...)
+	}
+	text := container.New(layout.NewCustomPaddedVBoxLayout(-2*theme.InnerPadding()), r.name, r.detail)
+	r.content = container.NewBorder(nil, nil, ends(left, r.icon), ends(r.value, right), text)
+}
+
+func (r *row) setIcon(isDir bool) {
+	if isDir {
+		r.icon.SetResource(theme.FolderIcon())
+	} else {
+		r.icon.SetResource(theme.FileIcon())
+	}
+}
+
+// contentsRow is a row of the folder's contents, with a bar for its share.
+type contentsRow struct {
+	row
+	bar *widget.ProgressBar
+}
+
 func newRow(onOpen func(*scan.Node), onMenu func(*scan.Node, fyne.Position)) fyne.CanvasObject {
-	bar := widget.NewProgressBar()
-	bar.TextFormatter = func() string { return "" }
-	size := widget.NewLabel("")
-	size.Alignment = fyne.TextAlignTrailing
-	name := widget.NewLabel("")
-	name.Truncation = fyne.TextTruncateEllipsis
-	right := container.NewHBox(container.NewGridWrap(fyne.NewSize(90, 30), size), container.NewGridWrap(fyne.NewSize(60, 30), bar))
-	r := &row{content: container.NewBorder(nil, nil, widget.NewIcon(nil), right, name), onOpen: onOpen, onMenu: onMenu}
+	r := &contentsRow{bar: widget.NewProgressBar()}
+	r.bar.TextFormatter = func() string { return "" }
+	r.build(nil, container.NewCenter(container.NewGridWrap(fyne.NewSize(60, 30), r.bar)))
+	r.onOpen, r.onMenu = onOpen, onMenu
 	r.ExtendBaseWidget(r)
 	return r
 }
@@ -552,26 +592,54 @@ func newRow(onOpen func(*scan.Node), onMenu func(*scan.Node, fyne.Position)) fyn
 func (u *ui) updateRow(id widget.ListItemID, o fyne.CanvasObject) {
 	entry := u.items[id]
 	n := entry.Node
-	r := o.(*row)
+	r := o.(*contentsRow)
 	r.node = n
-	name := r.content.Objects[0].(*widget.Label)
-	icon := r.content.Objects[1].(*widget.Icon)
-	right := r.content.Objects[2].(*fyne.Container)
-	size := right.Objects[0].(*fyne.Container).Objects[0].(*widget.Label)
-	bar := right.Objects[1].(*fyne.Container).Objects[0].(*widget.ProgressBar)
-
-	name.SetText(n.Name)
-	if n.IsDir {
-		icon.SetResource(theme.FolderIcon())
-	} else {
-		icon.SetResource(theme.FileIcon())
+	r.name.SetText(n.Name)
+	r.setIcon(n.IsDir)
+	r.value.SetText(humanSize(entry.Size))
+	detail := ""
+	if free, differs := u.freed(n); differs {
+		detail = "Libera " + humanSize(free)
+		if u.byFree() {
+			detail = "Ocupa " + humanSize(n.Size())
+		}
 	}
-	size.SetText(humanSize(entry.Size))
+	r.detail.SetText(detail)
 	if u.total > 0 {
-		bar.SetValue(min(1, float64(entry.Size)/float64(u.total)))
+		r.bar.SetValue(min(1, float64(entry.Size)/float64(u.total)))
 	} else {
-		bar.SetValue(0)
+		r.bar.SetValue(0)
 	}
+	r.content.Refresh() // the width of the value changes its layout
+}
+
+// freed returns what deleting n would free, and whether that is worth telling
+// apart from its size. It isn't known while a scan runs.
+func (u *ui) freed(n *scan.Node) (free int64, differs bool) {
+	if u.rootNode == nil {
+		return 0, false
+	}
+	return freedFrom(u.rootNode, n)
+}
+
+func freedFrom(t *scan.Tree, n *scan.Node) (free int64, differs bool) {
+	free = t.Free(n)
+	return free, worthTelling(n.Size(), free)
+}
+
+// worthTelling reports whether what something frees is different enough from
+// its size to show both.
+func worthTelling(size, free int64) bool { return size-free >= max(1<<20, size/100) }
+
+// byFree reports whether entries are measured by what they free.
+func (u *ui) byFree() bool { return u.views.byFree.Checked && u.rootNode != nil }
+
+// entries returns what is in n, largest first, measured as chosen.
+func (u *ui) entries(n *scan.Node) ([]scan.SizedNode, int64) {
+	if u.byFree() {
+		return u.rootNode.FreeEntries(n)
+	}
+	return n.SortedEntries()
 }
 
 func humanSize(b int64) string {

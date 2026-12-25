@@ -52,7 +52,7 @@ func main() {
 		runtime.GC()
 		var ms runtime.MemStats
 		runtime.ReadMemStats(&ms)
-		fmt.Printf("%v  files=%d size=%d errors=%d heap=%dMB\n", elapsed.Round(time.Millisecond), n.Files(), n.Size(), p.Errors.Load(), ms.HeapAlloc>>20)
+		fmt.Printf("%v  files=%d size=%d free=%d errors=%d heap=%dMB\n", elapsed.Round(time.Millisecond), n.Files(), n.Size(), t.Free(n), p.Errors.Load(), ms.HeapAlloc>>20)
 		if *save != "" {
 			saveTree(*save, t, id)
 		}

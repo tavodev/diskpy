@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -64,7 +65,7 @@ func checkLayout(t *testing.T, u *ui, when string) {
 	t.Helper()
 	v := &u.views
 	bottom := float32(0)
-	for _, o := range []fyne.CanvasObject{v.search, v.view, v.day, v.list, v.trash} {
+	for _, o := range []fyne.CanvasObject{v.search, v.view, v.day, v.byFree, u.list, v.list, v.trash} {
 		if !o.Visible() {
 			continue
 		}
@@ -83,6 +84,7 @@ func TestLargestAndSearch(t *testing.T) {
 	root := u.current
 	a := child(t, root, "a")
 
+	checkLayout(t, u, "contents")
 	u.choose(viewLargest)
 	checkShown(t, u, "largest", "film.mov | a/deep | 800.0 KB", "notes.txt | a | 100.0 KB", "film.txt | En esta carpeta | 40.0 KB")
 	u.navigate(a)
@@ -247,5 +249,65 @@ func TestChanges(t *testing.T) {
 	u.views.day.SetSelectedIndex(0)
 	if got := u.shown()[0]; !strings.Contains(got, formatDay(taken.AddDate(0, 0, 5))) {
 		t.Errorf("after choosing another day: %q", got)
+	}
+}
+
+// Copies on APFS share their data, so what a folder frees isn't its size.
+func TestRealSpace(t *testing.T) {
+	const mb = 1 << 20
+	u := newTestUI(t, map[string]int{"copies/a": 4 * mb, "plain": 6 * mb, "p/package.json": 0, "p/node_modules/x": 3 * mb})
+	for _, c := range [][2]string{{"copies/a", "copies/b"}, {"copies/a", "copies/c"}, {"p/node_modules/x", "kept"}} {
+		if out, err := exec.Command("cp", "-c", filepath.Join(u.root, c[0]), filepath.Join(u.root, c[1])).CombinedOutput(); err != nil {
+			t.Skipf("no clones here: %s", out)
+		}
+	}
+	u.rootNode = mustScan(t, u.root)
+	u.navigate(u.rootNode.Root)
+	copies := child(t, u.current, "copies")
+
+	rowOf := func(name string) (value, detail string) {
+		t.Helper()
+		for i, e := range u.items {
+			if e.Node.Name == name {
+				r := newRow(u.open, u.showMenu)
+				u.updateRow(i, r)
+				return r.(*contentsRow).value.Text, r.(*contentsRow).detail.Text
+			}
+		}
+		t.Fatalf("no row for %s", name)
+		return "", ""
+	}
+	const size = "12.0 MB"
+	if value, detail := rowOf("copies"); value != size || detail != "Libera 4.0 MB" {
+		t.Errorf("copies: %q, %q", value, detail)
+	}
+	if value, detail := rowOf("plain"); value != "6.0 MB" || detail != "" {
+		t.Errorf("plain: %q, %q", value, detail)
+	}
+	if u.items[0].Node != copies {
+		t.Errorf("first is %s, want the largest", u.items[0].Node.Name)
+	}
+
+	u.views.byFree.SetChecked(true)
+	if value, detail := rowOf("copies"); value != "4.0 MB" || detail != "Ocupa "+size {
+		t.Errorf("copies by what it frees: %q, %q", value, detail)
+	}
+	if u.items[0].Node.Name != "plain" || u.tree.children[0].Node.Name != "plain" {
+		t.Errorf("first are %s and %s, want what frees the most", u.items[0].Node.Name, u.tree.children[0].Node.Name)
+	}
+
+	u.choose(viewRegen)
+	checkShown(t, u, "regenerable", "Dependencias de Node.js | Libera 0 B · 1 carpeta | 3.0 MB", "node_modules | Libera 0 B · p | 3.0 MB")
+	u.openResult(u.views.results[0])
+	if got, want := u.views.trash.Text, "Mover 1 carpeta… (libera 0 B)"; got != want {
+		t.Errorf("button says %q, want %q", got, want)
+	}
+
+	// Sizes come back while a scan runs, as the rest isn't known yet.
+	u.choose(viewContents)
+	u.rootNode = nil
+	u.refreshView()
+	if value, detail := rowOf("copies"); value != size || detail != "" {
+		t.Errorf("while scanning: %q, %q", value, detail)
 	}
 }

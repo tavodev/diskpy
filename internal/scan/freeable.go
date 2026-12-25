@@ -68,7 +68,7 @@ func (w *freeWalk) root(ctx context.Context, path string) error {
 	if err != nil {
 		return err
 	}
-	w.s = &scanner{ctx: ctx, dev: uint64(info.Sys().(*syscall.Stat_t).Dev), sharing: true}
+	w.s = &scanner{ctx: ctx, dev: uint64(info.Sys().(*syscall.Stat_t).Dev)}
 	if info.IsDir() {
 		w.dir(path)
 		w.wg.Wait()

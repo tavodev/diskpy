@@ -16,6 +16,8 @@ type arena struct {
 	nodes []Node
 	ptrs  []*Node
 	names []byte
+
+	details detailWriter
 }
 
 func (a *arena) node() *Node {

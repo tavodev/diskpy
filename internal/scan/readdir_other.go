@@ -16,6 +16,8 @@ func regularFileSize(path string, device uint64) (int64, bool) {
 	return int64(st.Blocks) * 512, uint64(st.Dev) == device && st.Nlink == 1
 }
 
+func fileSharing(string) (sharing, bool) { return sharing{}, false }
+
 // readDir is the portable fallback: readdir plus an lstat per entry. It returns
 // how many entries could not be read.
 func (s *scanner) readDir(path string, fn func(entry)) (skipped int64, err error) {

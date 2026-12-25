@@ -21,6 +21,7 @@ var Workers = defaultWorkers()
 func defaultWorkers() int {
 	if runtime.GOOS == "darwin" {
 		// More concurrent bulk reads contend in APFS, and fewer leave it idle.
+		// See also openSlots.
 		// Measured on a 14-core M4 Pro with cmd/bench -w, idle and under load.
 		return min(8, runtime.GOMAXPROCS(0))
 	}
@@ -34,7 +35,7 @@ type Node struct {
 	Parent   *Node
 	children atomic.Pointer[[]*Node] // published once, when the dir is listed
 	size     atomic.Int64            // bytes allocated on disk, grows during a scan
-	files    atomic.Uint32           // files in this directory's subtree
+	files    atomic.Uint32           // files in this directory's subtree; in a file, see details
 	IsDir    bool
 }
 
@@ -109,13 +110,18 @@ func (n *Node) SortedEntries() ([]SizedNode, int64) {
 		previous = size
 	}
 	if !ordered {
-		if len(entries) >= 16_384 {
-			entries = radixSortSizes(entries)
-		} else {
-			slices.SortFunc(entries, func(a, b SizedNode) int { return cmp.Compare(b.Size, a.Size) })
-		}
+		entries = sortSized(entries)
 	}
 	return entries, total
+}
+
+// sortSized sorts entries, largest first. It may use another slice for it.
+func sortSized(entries []SizedNode) []SizedNode {
+	if len(entries) >= 16_384 {
+		return radixSortSizes(entries)
+	}
+	slices.SortFunc(entries, func(a, b SizedNode) int { return cmp.Compare(b.Size, a.Size) })
+	return entries
 }
 
 // Path returns the absolute path of the node.
@@ -132,10 +138,14 @@ type Tree struct {
 	Root       *Node
 	links      *links
 	unreadable *unreadable
+	details    *details
+	kept       atomic.Pointer[map[*Node]int64] // what deleting a directory doesn't free, if anything
 }
 
 func newTree(root *Node) *Tree {
-	return &Tree{Root: root, links: newLinks(), unreadable: newUnreadable()}
+	t := &Tree{Root: root, links: newLinks(), unreadable: newUnreadable(), details: &details{}}
+	t.kept.Store(&map[*Node]int64{})
+	return t
 }
 
 // Errors returns how many directories and entries in the tree could not be read.
@@ -145,16 +155,21 @@ func (t *Tree) Errors() int64 {
 	return t.unreadable.total
 }
 
-// Remove takes n, which must not be the root, out of the tree, e.g. after it
-// was deleted. Data still reachable through a hard link elsewhere stays counted.
-func (t *Tree) Remove(n *Node) {
-	parent := n.Parent
-	children := slices.DeleteFunc(slices.Clone(parent.Children()), func(c *Node) bool { return c == n })
-	parent.setChildren(children)
-	parent.addUp(-n.Size(), -int64(n.Files()))
-	t.links.drop(n)
-	t.unreadable.drop(n)
+// Remove takes nodes out of the tree, e.g. after they were moved to the Trash.
+// None may be the root or inside another. Data still reachable through a hard
+// link elsewhere stays counted. Other goroutines can read the tree meanwhile.
+func (t *Tree) Remove(nodes ...*Node) {
+	for _, n := range nodes {
+		parent := n.Parent
+		children := slices.DeleteFunc(slices.Clone(parent.Children()), func(c *Node) bool { return c == n })
+		parent.setChildren(children)
+		parent.addUp(-n.Size(), -int64(n.Files()))
+		t.links.drop(n)
+		t.unreadable.drop(n)
+	}
+	t.links.recount(context.Background())
 	t.links.settle()
+	t.settleFree()
 }
 
 // Progress holds live counters, safe to read concurrently while a scan runs.
@@ -174,7 +189,7 @@ type entry struct {
 	size         int64 // allocated bytes (files only)
 	ino          uint64
 	nlink        uint32
-	sharing      sharing // only if the scanner asks for it
+	sharing      sharing
 }
 
 type job struct {
@@ -186,7 +201,7 @@ type scanner struct {
 	ctx      context.Context
 	progress *Progress
 	dev      uint64
-	sharing  bool // read how files share blocks, which is several times slower
+	attrs    atomic.Int32 // what the file system supports, see sharingAttrs
 
 	// Pending directories, used as a stack so the walk stays depth-first and
 	// the queue stays small.
@@ -197,6 +212,7 @@ type scanner struct {
 
 	links      *links
 	unreadable *unreadable
+	details    *details
 }
 
 // Scan walks root without following symlinks or crossing filesystem
@@ -227,6 +243,7 @@ func Scan(ctx context.Context, root string, p *Progress) (*Tree, error) {
 		return nil, err
 	}
 	t.links.settle()
+	t.settleFree()
 	return t, nil
 }
 
@@ -237,6 +254,7 @@ func newScanner(ctx context.Context, p *Progress, dev uint64, t *Tree) *scanner 
 		dev:        dev,
 		links:      t.links,
 		unreadable: t.unreadable,
+		details:    t.details,
 	}
 	s.cond = sync.NewCond(&s.mu)
 	return s
@@ -332,6 +350,7 @@ func (s *scanner) list(j job, a *arena, scratch []*Node) ([]job, []*Node) {
 			}
 		} else {
 			files++
+			a.details.set(s.details, child, &e)
 			if e.nlink <= 1 || s.links.add(e.ino, e.size, e.nlink, child) {
 				if e.size != 0 {
 					child.size.Store(e.size)

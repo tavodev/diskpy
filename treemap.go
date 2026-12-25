@@ -39,6 +39,9 @@ type hit struct {
 type Treemap struct {
 	widget.BaseWidget
 
+	// Entries returns what to draw inside a directory, largest first.
+	Entries func(*scan.Node) ([]scan.SizedNode, int64)
+
 	OnOpen  func(*scan.Node)                // a directory was clicked
 	OnHover func(*scan.Node)                // nil when the pointer leaves
 	OnMenu  func(*scan.Node, fyne.Position) // right click, at a canvas position
@@ -50,7 +53,7 @@ type Treemap struct {
 }
 
 func NewTreemap() *Treemap {
-	t := &Treemap{}
+	t := &Treemap{Entries: (*scan.Node).SortedEntries}
 	t.ExtendBaseWidget(t)
 	return t
 }
@@ -159,7 +162,7 @@ func (t *Treemap) build(size fyne.Size) []fyne.CanvasObject {
 		}
 		addLabel(treemap.Rect{X: r.X, Y: r.Y, W: r.W, H: headerHeight}, label, bold)
 		inner := treemap.Rect{X: r.X + 2, Y: r.Y + headerHeight, W: r.W - 4, H: r.H - headerHeight - 2}
-		grand, total := c.SortedEntries()
+		grand, total := t.Entries(c)
 		treemap.Walk(grand, nodeWeight, float64(total), inner, 4, func(j int, cr treemap.Rect) bool {
 			if len(objs) >= maxObjects {
 				return false

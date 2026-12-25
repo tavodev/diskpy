@@ -5,22 +5,27 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"math"
 	"path/filepath"
 	"strings"
 )
 
 // File layout: magic, 8-byte stamp, then nodes in pre-order. Each node is a
-// kind byte, a uvarint-prefixed name, and then the allocated size for a file,
-// the size and inode for a hard-linked file, or the child count for a
-// directory, preceded by its error count if it could not be fully read.
+// kind byte, a uvarint-prefixed name, and then the allocated size for a file, or
+// the child count for a directory, preceded by its error count if it could not
+// be fully read. After its size, a hard-linked file has its inode and number of
+// links, and one that shares data with clones has their ID and number, and its
+// private size.
 // Directory totals are recomputed on load.
-const magic = "DSKP\x03"
+const magic = "DSKP\x04"
 
 const (
 	kindFile = iota
 	kindDir
 	kindLink
 	kindDirErrors
+	kindShared
+	kindSharedLink
 )
 
 var errCorrupt = errors.New("scan: corrupt tree file")
@@ -31,30 +36,39 @@ func Save(w io.Writer, t *Tree, stamp uint64) error {
 	defer t.links.mu.Unlock()
 	t.unreadable.mu.Lock()
 	defer t.unreadable.mu.Unlock()
+	t.details.mu.Lock()
+	defer t.details.mu.Unlock()
 	bw := bufio.NewWriterSize(w, 1<<20)
 	bw.WriteString(magic)
 	bw.Write(binary.LittleEndian.AppendUint64(nil, stamp))
 
-	hasLinks := len(t.links.byNode) != 0
 	var write func(n *Node) error
 	write = func(n *Node) error {
-		if bw.Available() < len(n.Name)+1+3*binary.MaxVarintLen64 {
+		if bw.Available() < len(n.Name)+1+7*binary.MaxVarintLen64 {
 			if err := bw.Flush(); err != nil {
 				return err
 			}
 		}
 		var ino uint64
 		var failed int64
+		var shared detail
 		kind := byte(kindFile)
 		if n.IsDir {
 			kind = kindDir
 			if failed = t.unreadable.counts[n]; failed != 0 {
 				kind = kindDirErrors
 			}
-		} else if hasLinks {
+		} else if i := n.files.Load(); i != 0 {
+			shared = *t.details.at(i)
 			var linked bool
-			if ino, linked = t.links.byNode[n]; linked {
+			ino, linked = t.links.byNode[n]
+			switch {
+			case linked && shared.cloneID != 0:
+				kind = kindSharedLink
+			case linked:
 				kind = kindLink
+			case shared.cloneID != 0:
+				kind = kindShared
 			}
 		}
 		buf := append(bw.AvailableBuffer(), kind)
@@ -64,15 +78,23 @@ func Save(w io.Writer, t *Tree, stamp uint64) error {
 		switch kind {
 		case kindFile:
 			buf = binary.AppendUvarint(buf, uint64(n.Size()))
-		case kindLink:
+		case kindShared:
+			buf = binary.AppendUvarint(buf, uint64(n.Size()))
+		case kindLink, kindSharedLink:
 			buf = binary.AppendUvarint(buf, uint64(t.links.inodes[ino].size))
 			buf = binary.AppendUvarint(buf, ino)
+			buf = binary.AppendUvarint(buf, uint64(t.links.inodes[ino].nlink))
 		case kindDir, kindDirErrors:
 			if kind == kindDirErrors {
 				buf = binary.AppendUvarint(buf, uint64(failed))
 			}
 			children = n.Children()
 			buf = binary.AppendUvarint(buf, uint64(len(children)))
+		}
+		if kind == kindShared || kind == kindSharedLink {
+			buf = binary.AppendUvarint(buf, shared.cloneID)
+			buf = binary.AppendUvarint(buf, uint64(shared.clones))
+			buf = binary.AppendUvarint(buf, uint64(shared.private))
 		}
 		if _, err := bw.Write(buf); err != nil {
 			return err
@@ -151,7 +173,7 @@ func Load(r io.Reader) (*Tree, uint64, error) {
 	var read func(parent *Node) (*Node, error)
 	read = func(parent *Node) (*Node, error) {
 		k := input.take(1)
-		if k == nil || k[0] > kindDirErrors {
+		if k == nil || k[0] > kindSharedLink {
 			return nil, errCorrupt
 		}
 		kind := k[0]
@@ -185,12 +207,29 @@ func Load(r io.Reader) (*Tree, uint64, error) {
 				n.size.Store(int64(v))
 			}
 			return n, nil
-		case kindLink:
-			ino, ok := input.uvarint()
-			if !ok {
-				return nil, errCorrupt
+		case kindShared, kindLink, kindSharedLink:
+			var shared detail
+			carries := true
+			if kind != kindShared {
+				ino, ok1 := input.uvarint()
+				nlink, ok2 := input.uvarint()
+				if !ok1 || !ok2 || nlink > math.MaxUint32 {
+					return nil, errCorrupt
+				}
+				shared.linked = true
+				carries = t.links.add(ino, int64(v), uint32(nlink), n)
 			}
-			if t.links.add(ino, int64(v), 0, n) {
+			if kind != kindLink {
+				id, ok1 := input.uvarint()
+				clones, ok2 := input.uvarint()
+				private, ok3 := input.uvarint()
+				if !ok1 || !ok2 || !ok3 || clones > math.MaxUint32 {
+					return nil, errCorrupt
+				}
+				shared.cloneID, shared.clones, shared.private = id, uint32(clones), int64(private)
+			}
+			a.details.put(t.details, n, shared)
+			if carries {
 				n.size.Store(int64(v))
 			}
 			return n, nil
@@ -230,5 +269,6 @@ func Load(r io.Reader) (*Tree, uint64, error) {
 		return nil, 0, err
 	}
 	t.Root = root
+	t.settleFree()
 	return t, stamp, nil
 }
