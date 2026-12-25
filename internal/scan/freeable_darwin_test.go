@@ -154,6 +154,31 @@ func TestFreeableCompressed(t *testing.T) {
 	}
 }
 
+// Clones in separate folders share their data with each other.
+func TestFreeableSeveral(t *testing.T) {
+	root := t.TempDir()
+	data(t, root+"/a/x", 2*mib)
+	clone(t, root+"/a/x", root+"/b/x")
+	link(t, root+"/a/x", root+"/c")
+	for _, tc := range []struct {
+		paths []string
+		want  int64
+	}{
+		{nil, 0},
+		{[]string{"/a"}, 0},
+		{[]string{"/a", "/b"}, 0}, // c is still there
+		{[]string{"/a", "/b", "/c"}, 2 * mib},
+	} {
+		var paths []string
+		for _, p := range tc.paths {
+			paths = append(paths, root+p)
+		}
+		if got, err := Freeable(context.Background(), paths...); err != nil || got != tc.want {
+			t.Errorf("%q: got %d, %v; want %d", tc.paths, got, err, tc.want)
+		}
+	}
+}
+
 func TestFreeableErrors(t *testing.T) {
 	root := t.TempDir()
 	write(t, root+"/x", 10)

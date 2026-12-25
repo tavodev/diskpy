@@ -5,6 +5,7 @@ go 1.27.5
 require (
 	fyne.io/fyne/v2 v2.8.1
 	golang.org/x/sys v0.50.0
+	golang.org/x/text v0.44.0
 )
 
 require (
@@ -39,6 +40,5 @@ require (
 	github.com/yuin/goldmark v1.8.2 // indirect
 	golang.org/x/image v0.45.0 // indirect
 	golang.org/x/net v0.64.0 // indirect
-	golang.org/x/text v0.44.0 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )

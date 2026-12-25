@@ -47,7 +47,12 @@ type ui struct {
 	list      *widget.List
 	back      *widget.Button
 	tree      *Treemap
+	views     views
 	summary   string
+
+	// Replaced in tests.
+	async     func(func())       // runs a function off the UI thread
+	trashPath func(string) error // moves a path to the Trash
 }
 
 func main() {
@@ -62,7 +67,7 @@ func main() {
 			root = last
 		}
 	}
-	u := &ui{win: w, root: root}
+	u := &ui{win: w, root: root, async: func(f func()) { go f() }, trashPath: finder.Trash}
 	w.SetContent(u.build())
 	// Finder used to pass -psn_… to apps it launched.
 	arg := len(os.Args) > 1 && !strings.HasPrefix(os.Args[1], "-psn")
@@ -99,7 +104,7 @@ func (u *ui) build() fyne.CanvasObject {
 	u.tree.OnHover = u.hover
 	u.tree.OnMenu = u.showMenu
 
-	split := container.NewHSplit(u.list, u.tree)
+	split := container.NewHSplit(u.buildViews(), u.tree)
 	split.Offset = 0.35
 
 	top := container.NewBorder(nil, nil, u.back, container.NewHBox(copyPath, disk, pick, full, run), u.pathLabel)
@@ -161,6 +166,7 @@ func (u *ui) scan(dir string, full bool) {
 	u.rootNode = nil
 	u.setScanning(true)
 	u.offerRetry()
+	u.showResults()
 	u.summary = ""
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -245,6 +251,12 @@ func (u *ui) scan(dir string, full bool) {
 		if err == nil && treeChanged {
 			saveCache(tree, plan.stamp)
 		}
+		if err == nil {
+			now := time.Now()
+			touchCache(root, now)
+			recordPast(tree, now)
+			pruneCache(now)
+		}
 		fyne.Do(func() {
 			if ctx.Err() != nil {
 				return
@@ -268,6 +280,7 @@ func (u *ui) scan(dir string, full bool) {
 			} else if treeChanged {
 				u.refreshView() // keep wherever the user browsed to
 			}
+			u.showResults()
 		})
 	}()
 }
@@ -331,6 +344,7 @@ func (u *ui) navigate(n *scan.Node) {
 	u.showPath()
 	u.refreshView()
 	u.list.ScrollToTop()
+	u.showResults()
 }
 
 // refreshView re-reads the current node, which grows while a scan runs.
@@ -368,6 +382,11 @@ func (u *ui) showMenu(n *scan.Node, pos fyne.Position) {
 	// be removed from.
 	trash.Disabled = u.scanning || u.rootNode == nil || n.Parent == nil
 	menu := fyne.NewMenu("", reveal, open, copyPath, fyne.NewMenuItemSeparator(), trash)
+	if u.views.list.Visible() && n.Parent != nil {
+		goTo := fyne.NewMenuItem("Ir a su carpeta", func() { u.showInFolder(n) })
+		goTo.Icon = theme.FolderOpenIcon()
+		menu.Items = append([]*fyne.MenuItem{goTo}, menu.Items...)
+	}
 	widget.ShowPopUpMenuAtPosition(menu, u.win.Canvas(), pos)
 }
 
@@ -376,13 +395,23 @@ func (u *ui) copyPath(path string) {
 	u.status.SetText("Ruta copiada: " + path)
 }
 
-func (u *ui) confirmTrash(n *scan.Node) {
-	kind := "el archivo"
-	if n.IsDir {
-		kind = fmt.Sprintf("la carpeta (%d archivos)", n.Files())
+// confirmTrash asks before moving nodes, none inside another, to the Trash.
+func (u *ui) confirmTrash(nodes ...*scan.Node) {
+	var size int64
+	paths := make([]string, len(nodes))
+	for i, n := range nodes {
+		size += n.Size()
+		paths[i] = n.Path()
 	}
-	size, path := n.Size(), n.Path()
-	msg := widget.NewLabel(fmt.Sprintf("Se moverá %s «%s» a la Papelera.\nOcupa %s.", kind, n.Name, humanSize(size)))
+	what := fmt.Sprintf("Se moverán %d carpetas a la Papelera.\nOcupan", len(nodes))
+	if len(nodes) == 1 {
+		kind := "el archivo"
+		if nodes[0].IsDir {
+			kind = fmt.Sprintf("la carpeta (%d archivos)", nodes[0].Files())
+		}
+		what = fmt.Sprintf("Se moverá %s «%s» a la Papelera.\nOcupa", kind, nodes[0].Name)
+	}
+	msg := widget.NewLabel(fmt.Sprintf("%s %s.", what, humanSize(size)))
 	msg.Alignment = fyne.TextAlignCenter
 	msg.Wrapping = fyne.TextWrapWord // names can be long
 	freed := widget.NewLabel("Calculando cuánto espacio se liberará…\n")
@@ -394,32 +423,22 @@ func (u *ui) confirmTrash(n *scan.Node) {
 			return
 		}
 		tree := u.rootNode
-		if u.scanning || tree == nil || !inTree(n, tree) {
+		if u.scanning || tree == nil || slices.ContainsFunc(nodes, func(n *scan.Node) bool { return !inTree(n, tree) }) {
 			dialog.ShowInformation("No se movió nada", "El escaneo cambió mientras confirmabas. Inténtalo de nuevo cuando termine.", u.win)
 			return
 		}
-		if err := finder.Trash(path); err != nil {
-			dialog.ShowError(err, u.win)
-			return
-		}
-		size := n.Size()
-		tree.Remove(n)
-		u.refreshView()
-		u.offerRetry()
-		u.summary = fmt.Sprintf("«%s» movido a la Papelera (%s) · total %s",
-			n.Name, humanSize(size), humanSize(tree.Root.Size()))
-		u.status.SetText(u.summary)
+		u.moveToTrash(nodes)
 	}, u.win)
 	confirm.Resize(fyne.NewSize(480, 0)) // as tall as it needs
 	confirm.Show()
-	go func() {
-		free, err := scan.Freeable(ctx, path)
+	u.async(func() {
+		free, err := scan.Freeable(ctx, paths...)
 		fyne.Do(func() {
 			if ctx.Err() == nil {
 				freed.SetText(freedText(size, free, err))
 			}
 		})
-	}()
+	})
 }
 
 // freedText tells how much of an entry that takes up size emptying the Trash

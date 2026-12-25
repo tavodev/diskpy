@@ -17,42 +17,22 @@ type sharing struct {
 	clones  uint32 // files with this cloneID, itself included; 0 if unknown
 }
 
-// Freeable reads the file or directory at path and returns the most space that
-// deleting it can free. Unlike Node.Size, it counts blocks shared by APFS
-// clones once, and leaves out data that clones or hard links elsewhere keep.
-func Freeable(ctx context.Context, path string) (int64, error) {
-	info, err := os.Lstat(path)
-	if err != nil {
-		return 0, err
-	}
+// Freeable reads the files and directories at paths and returns the most space
+// that deleting all of them can free. Unlike Node.Size, it counts blocks shared
+// by APFS clones once, and leaves out data that clones or hard links elsewhere
+// keep. No path may be inside another.
+func Freeable(ctx context.Context, paths ...string) (int64, error) {
 	w := &freeWalk{
-		s:      &scanner{ctx: ctx, dev: uint64(info.Sys().(*syscall.Stat_t).Dev), sharing: true},
 		slots:  make(chan struct{}, Workers-1),
 		links:  map[uint64]uint32{},
 		groups: map[uint64]*cloneGroup{},
 	}
-	if info.IsDir() {
-		w.dir(path)
-		w.wg.Wait()
-	} else {
-		name, found := filepath.Base(path), false
-		_, err := w.s.readDir(filepath.Dir(path), func(e entry) {
-			if string(e.name) == name {
-				found = true
-				w.add(e)
-			}
-		})
-		if err != nil {
+	for _, path := range paths {
+		if err := w.root(ctx, path); err != nil {
 			return 0, err
 		}
-		if !found {
-			return 0, os.ErrNotExist
-		}
 	}
-	if err := ctx.Err(); err != nil {
-		return 0, err
-	}
-	return w.total(), nil
+	return w.total(), ctx.Err()
 }
 
 type cloneGroup struct {
@@ -74,6 +54,31 @@ type freeWalk struct {
 	// Files that share some blocks, with no telling with whom.
 	partial       int
 	partialShared int64
+}
+
+// root adds one of the paths asked for.
+func (w *freeWalk) root(ctx context.Context, path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	w.s = &scanner{ctx: ctx, dev: uint64(info.Sys().(*syscall.Stat_t).Dev), sharing: true}
+	if info.IsDir() {
+		w.dir(path)
+		w.wg.Wait()
+		return ctx.Err()
+	}
+	name, found := filepath.Base(path), false
+	_, err = w.s.readDir(filepath.Dir(path), func(e entry) {
+		if string(e.name) == name {
+			found = true
+			w.add(e)
+		}
+	})
+	if err == nil && !found {
+		err = os.ErrNotExist
+	}
+	return err
 }
 
 // dir adds everything below path. Directories that can't be read add nothing.

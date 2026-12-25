@@ -3,6 +3,9 @@
 diskpy is a macOS disk usage analyzer built with Go and [Fyne](https://fyne.io). It shows which files and folders take up space in an interactive treemap and a size-sorted list.
 
 - Browse results while the parallel scan runs.
+- List the largest files at any depth, or search by name.
+- Find folders that developer tools can create again, such as `node_modules`, `DerivedData` and package manager caches, and move the ones you choose to the Trash.
+- Compare with an earlier day to see what grew.
 - Right-click an entry to show it in Finder, open it, copy its path, or move it to the Trash after confirming.
 - Reload previous results from a local cache. When the macOS FSEvents journal is available, diskpy refreshes the directories that changed.
 
@@ -23,9 +26,11 @@ open build/diskpy.app
 
 The interface is in Spanish. Choose **Carpeta** to scan a folder or a mounted volume, **Disco** to scan from `/`, and **Escanear** to refresh the selected location. **Escaneo completo** reads it again from scratch, ignoring earlier results. Click a folder to drill down.
 
+The menu above the list changes what it shows about the current folder: its contents, **Archivos más grandes**, **Carpetas regenerables** or **Cambios desde otro día**. Folders with ambiguous names, such as `target` or `dist`, are only listed next to a project file such as `Cargo.toml` or `package.json`, and folders inside apps, hidden folders and `Library` are left alone except for known caches. Check that you can still install or build a project before removing its folders.
+
 diskpy measures allocated file bytes, counts hard-linked data once per scan, and skips symlinks when descending directories. APFS clones each count at full size, so the confirmation for moving an entry to the Trash works out how much space emptying it can really free. A full scan stays on the selected filesystem. To include protected folders, grant diskpy Full Disk Access in **System Settings → Privacy & Security**. The status line shows how many entries or directories the scan could not read. After granting access, choose **Escaneo completo**, which also appears next to that count: a normal refresh doesn't notice the new permission.
 
-Scan results, including file and directory names, are cached locally in `~/Library/Caches/diskpy`.
+Scan results, including file and directory names, are cached locally in `~/Library/Caches/diskpy`, readable only by you. To compare with earlier days, diskpy also keeps there the names and sizes of entries of 1 MB or more from the first scan of each day: up to 30 days per folder, for 90 days at most. Results for folders not scanned in 90 days are deleted.
 
 ## Development
 
