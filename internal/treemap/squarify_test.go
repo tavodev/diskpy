@@ -45,3 +45,29 @@ func TestSquarifyEmpty(t *testing.T) {
 		}
 	}
 }
+
+func TestWalkSkipsSmallRectanglesWithoutRescaling(t *testing.T) {
+	values := []float64{120, 80, 80, 1, 1, 1, 0}
+	bounds := Rect{W: 30, H: 20}
+	all := Squarify(values, bounds)
+	var visited []int
+	Walk(values, func(v float64) float64 { return v }, 283, bounds, 4, func(i int, rect Rect) bool {
+		if rect != all[i] {
+			t.Errorf("rectangle %d = %+v, want %+v", i, rect, all[i])
+		}
+		visited = append(visited, i)
+		return true
+	})
+	if len(visited) != 3 || visited[0] != 0 || visited[1] != 1 || visited[2] != 2 {
+		t.Fatalf("visited %v, want [0 1 2]", visited)
+	}
+
+	visits := 0
+	Walk(values, func(v float64) float64 { return v }, 283, bounds, 0, func(int, Rect) bool {
+		visits++
+		return false
+	})
+	if visits != 1 {
+		t.Fatalf("got %d visits after stopping, want 1", visits)
+	}
+}

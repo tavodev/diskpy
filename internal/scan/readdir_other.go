@@ -7,13 +7,23 @@ import (
 	"syscall"
 )
 
-// readDir is the portable fallback: readdir plus an lstat per entry.
-func (s *scanner) readDir(path string, fn func(entry)) error {
+func regularFileSize(path string, device uint64) (int64, bool) {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return 0, false
+	}
+	st := info.Sys().(*syscall.Stat_t)
+	return int64(st.Blocks) * 512, uint64(st.Dev) == device && st.Nlink == 1
+}
+
+// readDir is the portable fallback: readdir plus an lstat per entry. It returns
+// how many entries could not be read.
+func (s *scanner) readDir(path string, fn func(entry)) (skipped int64, err error) {
 	entries, err := os.ReadDir(path)
 	for _, de := range entries {
 		info, err := de.Info()
 		if err != nil {
-			s.progress.Errors.Add(1)
+			skipped++
 			continue
 		}
 		st := info.Sys().(*syscall.Stat_t)
@@ -26,5 +36,5 @@ func (s *scanner) readDir(path string, fn func(entry)) error {
 			nlink: uint32(st.Nlink),
 		})
 	}
-	return err
+	return skipped, err
 }

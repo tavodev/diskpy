@@ -4,6 +4,7 @@ package scan
 import (
 	"cmp"
 	"context"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -15,7 +16,16 @@ import (
 )
 
 // Workers is the number of goroutines listing directories concurrently.
-var Workers = runtime.NumCPU() * 2
+var Workers = defaultWorkers()
+
+func defaultWorkers() int {
+	if runtime.GOOS == "darwin" {
+		// More concurrent bulk reads contend in APFS, and fewer leave it idle.
+		// Measured on a 14-core M4 Pro with cmd/bench -w, idle and under load.
+		return min(8, runtime.GOMAXPROCS(0))
+	}
+	return runtime.NumCPU() * 2
+}
 
 // Node is a file or directory in the scanned tree. All methods are safe to
 // call while a scan is still filling the tree in.
@@ -24,18 +34,31 @@ type Node struct {
 	Parent   *Node
 	children atomic.Pointer[[]*Node] // published once, when the dir is listed
 	size     atomic.Int64            // bytes allocated on disk, grows during a scan
-	files    atomic.Uint32           // files in this subtree (1 for a file)
+	files    atomic.Uint32           // files in this directory's subtree
 	IsDir    bool
 }
 
-func (n *Node) Size() int64   { return n.size.Load() }
-func (n *Node) Files() uint32 { return n.files.Load() }
+func (n *Node) Size() int64 { return n.size.Load() }
+
+func (n *Node) Files() uint32 {
+	if !n.IsDir {
+		return 1
+	}
+	return n.files.Load()
+}
 
 // addUp adds to the totals of n and all its ancestors. Deltas may be negative.
 func (n *Node) addUp(bytes, files int64) {
+	if bytes == 0 && files == 0 {
+		return
+	}
 	for d := n; d != nil; d = d.Parent {
-		d.size.Add(bytes)
-		d.files.Add(uint32(files)) // two's complement: negative files subtract
+		if bytes != 0 {
+			d.size.Add(bytes)
+		}
+		if files != 0 {
+			d.files.Add(uint32(files)) // two's complement: negative files subtract
+		}
 	}
 }
 
@@ -47,23 +70,52 @@ func (n *Node) Children() []*Node {
 	return nil
 }
 
+func (n *Node) setChildren(children []*Node) {
+	if len(children) == 0 {
+		n.children.Store(nil)
+		return
+	}
+	n.children.Store(&children)
+}
+
 // Sorted returns a copy of n's children, largest first.
 func (n *Node) Sorted() []*Node {
-	type sized struct {
-		size int64
-		node *Node
-	}
-	children := n.Children()
-	tmp := make([]sized, len(children))
-	for i, c := range children {
-		tmp[i] = sized{c.Size(), c} // snapshot: sizes may change while sorting
-	}
-	slices.SortFunc(tmp, func(a, b sized) int { return cmp.Compare(b.size, a.size) })
-	out := make([]*Node, len(tmp))
-	for i, t := range tmp {
-		out[i] = t.node
+	entries, _ := n.SortedEntries()
+	out := make([]*Node, len(entries))
+	for i, e := range entries {
+		out[i] = e.Node
 	}
 	return out
+}
+
+// SizedNode pairs a child with the size it had when the list was sorted.
+type SizedNode struct {
+	Node *Node
+	Size int64
+}
+
+// SortedEntries snapshots the children by descending size and sums their sizes.
+func (n *Node) SortedEntries() ([]SizedNode, int64) {
+	children := n.Children()
+	entries := make([]SizedNode, len(children))
+	var total int64
+	ordered := true
+	previous := int64(math.MaxInt64)
+	for i, c := range children {
+		size := c.Size()
+		entries[i] = SizedNode{c, size}
+		total += max(0, size)
+		ordered = ordered && previous >= size
+		previous = size
+	}
+	if !ordered {
+		if len(entries) >= 16_384 {
+			entries = radixSortSizes(entries)
+		} else {
+			slices.SortFunc(entries, func(a, b SizedNode) int { return cmp.Compare(b.Size, a.Size) })
+		}
+	}
+	return entries, total
 }
 
 // Path returns the absolute path of the node.
@@ -77,8 +129,20 @@ func (n *Node) Path() string {
 // Tree is a scanned directory tree plus what keeping it up to date needs.
 // Its methods must not be called while a scan or rescan is updating it.
 type Tree struct {
-	Root  *Node
-	links *links
+	Root       *Node
+	links      *links
+	unreadable *unreadable
+}
+
+func newTree(root *Node) *Tree {
+	return &Tree{Root: root, links: newLinks(), unreadable: newUnreadable()}
+}
+
+// Errors returns how many directories and entries in the tree could not be read.
+func (t *Tree) Errors() int64 {
+	t.unreadable.mu.Lock()
+	defer t.unreadable.mu.Unlock()
+	return t.unreadable.total
 }
 
 // Remove takes n, which must not be the root, out of the tree, e.g. after it
@@ -86,18 +150,21 @@ type Tree struct {
 func (t *Tree) Remove(n *Node) {
 	parent := n.Parent
 	children := slices.DeleteFunc(slices.Clone(parent.Children()), func(c *Node) bool { return c == n })
-	parent.children.Store(&children)
+	parent.setChildren(children)
 	parent.addUp(-n.Size(), -int64(n.Files()))
 	t.links.drop(n)
+	t.unreadable.drop(n)
 	t.links.settle()
 }
 
 // Progress holds live counters, safe to read concurrently while a scan runs.
 type Progress struct {
-	Root   atomic.Pointer[Node] // set as soon as the scan starts
-	Files  atomic.Int64
-	Bytes  atomic.Int64
-	Errors atomic.Int64
+	Root    atomic.Pointer[Node] // set as soon as the scan starts
+	Files   atomic.Int64
+	Bytes   atomic.Int64
+	Errors  atomic.Int64    // failures in this run only; see Tree.Errors
+	Changed atomic.Bool     // an incremental update changed the cached tree
+	Preview chan<- struct{} // optional buffered signal for the first batch of a wide root
 }
 
 // entry is one directory entry as reported by readDir.
@@ -126,7 +193,8 @@ type scanner struct {
 	stack   []job
 	pending int // queued + in progress
 
-	links *links
+	links      *links
+	unreadable *unreadable
 }
 
 // Scan walks root without following symlinks or crossing filesystem
@@ -144,15 +212,14 @@ func Scan(ctx context.Context, root string, p *Progress) (*Tree, error) {
 	n := &Node{Name: root, IsDir: info.IsDir()}
 	if !n.IsDir {
 		n.size.Store(st.Blocks * 512)
-		n.files.Store(1)
 	}
 	p.Root.Store(n)
-	t := &Tree{Root: n, links: newLinks()}
+	t := newTree(n)
 	if !n.IsDir {
 		return t, nil
 	}
 
-	s := newScanner(ctx, p, uint64(st.Dev), t.links)
+	s := newScanner(ctx, p, uint64(st.Dev), t)
 	s.run([]job{{n, root}})
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -161,12 +228,13 @@ func Scan(ctx context.Context, root string, p *Progress) (*Tree, error) {
 	return t, nil
 }
 
-func newScanner(ctx context.Context, p *Progress, dev uint64, l *links) *scanner {
+func newScanner(ctx context.Context, p *Progress, dev uint64, t *Tree) *scanner {
 	s := &scanner{
-		ctx:      ctx,
-		progress: p,
-		dev:      dev,
-		links:    l,
+		ctx:        ctx,
+		progress:   p,
+		dev:        dev,
+		links:      t.links,
+		unreadable: t.unreadable,
 	}
 	s.cond = sync.NewCond(&s.mu)
 	return s
@@ -227,13 +295,31 @@ func childPath(dir, name string) string {
 	return dir + "/" + name
 }
 
+// recordErrors notes what the listing of dir could not read.
+func (s *scanner) recordErrors(dir *Node, skipped int64, err error) {
+	if err != nil {
+		skipped++
+	}
+	s.progress.Errors.Add(skipped)
+	s.unreadable.set(dir, skipped)
+}
+
 // list reads one directory, attaches its children and returns its
 // subdirectories. scratch is a reusable buffer, returned for the next call.
 func (s *scanner) list(j job, a *arena, scratch []*Node) ([]job, []*Node) {
 	dir := j.node
 	var subdirs []job
 	var files, bytes int64
-	err := s.readDir(j.path, func(e entry) {
+	var publishedFiles, publishedBytes int64
+	publish := func() {
+		dir.setChildren(a.children(scratch))
+		dir.addUp(bytes-publishedBytes, files-publishedFiles)
+		s.progress.Files.Add(files - publishedFiles)
+		s.progress.Bytes.Add(bytes - publishedBytes)
+		publishedFiles, publishedBytes = files, bytes
+	}
+	const previewEntries = 2048
+	skipped, err := s.readDir(j.path, func(e entry) {
 		child := a.node()
 		child.Name, child.Parent, child.IsDir = a.str(e.name), dir, e.isDir
 		scratch = append(scratch, child)
@@ -242,23 +328,28 @@ func (s *scanner) list(j job, a *arena, scratch []*Node) ([]job, []*Node) {
 			if !e.mount { // another filesystem: leave it empty
 				subdirs = append(subdirs, job{child, childPath(j.path, child.Name)})
 			}
-			return
+		} else {
+			files++
+			if e.nlink <= 1 || s.links.add(e.ino, e.size, child) {
+				if e.size != 0 {
+					child.size.Store(e.size)
+					bytes += e.size
+				}
+			}
 		}
-		child.files.Store(1)
-		files++
-		if e.nlink > 1 && !s.links.add(e.ino, e.size, child) {
-			return // hard link counted elsewhere
+		if len(scratch) == previewEntries {
+			publish() // expose the first batch while a large directory is still being read
+			if dir.Parent == nil {
+				select {
+				case s.progress.Preview <- struct{}{}:
+				default:
+				}
+			}
 		}
-		child.size.Store(e.size)
-		bytes += e.size
 	})
-	if err != nil {
-		s.progress.Errors.Add(1)
+	s.recordErrors(dir, skipped, err)
+	if len(scratch) != previewEntries {
+		publish()
 	}
-	children := a.children(scratch)
-	dir.children.Store(&children)
-	dir.addUp(bytes, files)
-	s.progress.Files.Add(files)
-	s.progress.Bytes.Add(bytes)
 	return subdirs, scratch
 }

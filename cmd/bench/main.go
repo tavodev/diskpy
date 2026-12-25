@@ -78,7 +78,7 @@ func runUpdate(file string) {
 	t = time.Now()
 	var p scan.Progress
 	check(scan.Rescan(context.Background(), tree, changes, &p))
-	fmt.Printf("rescan   %v  files=%d size=%d relisted-files=%d\n", time.Since(t).Round(time.Millisecond), n.Files(), n.Size(), p.Files.Load())
+	fmt.Printf("rescan   %v  files=%d size=%d relisted-files=%d errors=%d\n", time.Since(t).Round(time.Millisecond), n.Files(), n.Size(), p.Files.Load(), tree.Errors())
 	fmt.Printf("total    %v\n", time.Since(start).Round(time.Millisecond))
 	saveTree(file, tree, id)
 }

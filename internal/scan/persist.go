@@ -12,13 +12,15 @@ import (
 // File layout: magic, 8-byte stamp, then nodes in pre-order. Each node is a
 // kind byte, a uvarint-prefixed name, and then the allocated size for a file,
 // the size and inode for a hard-linked file, or the child count for a
-// directory. Directory totals are recomputed on load.
-const magic = "DSKP\x02"
+// directory, preceded by its error count if it could not be fully read.
+// Directory totals are recomputed on load.
+const magic = "DSKP\x03"
 
 const (
 	kindFile = iota
 	kindDir
 	kindLink
+	kindDirErrors
 )
 
 var errCorrupt = errors.New("scan: corrupt tree file")
@@ -27,51 +29,114 @@ var errCorrupt = errors.New("scan: corrupt tree file")
 func Save(w io.Writer, t *Tree, stamp uint64) error {
 	t.links.mu.Lock()
 	defer t.links.mu.Unlock()
+	t.unreadable.mu.Lock()
+	defer t.unreadable.mu.Unlock()
 	bw := bufio.NewWriterSize(w, 1<<20)
 	bw.WriteString(magic)
 	bw.Write(binary.LittleEndian.AppendUint64(nil, stamp))
 
-	var buf []byte
-	var write func(n *Node)
-	write = func(n *Node) {
-		ino, linked := t.links.byNode[n]
-		kind := byte(kindFile)
-		switch {
-		case n.IsDir:
-			kind = kindDir
-		case linked:
-			kind = kindLink
+	hasLinks := len(t.links.byNode) != 0
+	var write func(n *Node) error
+	write = func(n *Node) error {
+		if bw.Available() < len(n.Name)+1+3*binary.MaxVarintLen64 {
+			if err := bw.Flush(); err != nil {
+				return err
+			}
 		}
-		buf = append(buf[:0], kind)
+		var ino uint64
+		var failed int64
+		kind := byte(kindFile)
+		if n.IsDir {
+			kind = kindDir
+			if failed = t.unreadable.counts[n]; failed != 0 {
+				kind = kindDirErrors
+			}
+		} else if hasLinks {
+			var linked bool
+			if ino, linked = t.links.byNode[n]; linked {
+				kind = kindLink
+			}
+		}
+		buf := append(bw.AvailableBuffer(), kind)
 		buf = binary.AppendUvarint(buf, uint64(len(n.Name)))
 		buf = append(buf, n.Name...)
+		var children []*Node
 		switch kind {
 		case kindFile:
 			buf = binary.AppendUvarint(buf, uint64(n.Size()))
-			bw.Write(buf)
-			return
 		case kindLink:
 			buf = binary.AppendUvarint(buf, uint64(t.links.inodes[ino].size))
 			buf = binary.AppendUvarint(buf, ino)
-			bw.Write(buf)
-			return
+		case kindDir, kindDirErrors:
+			if kind == kindDirErrors {
+				buf = binary.AppendUvarint(buf, uint64(failed))
+			}
+			children = n.Children()
+			buf = binary.AppendUvarint(buf, uint64(len(children)))
 		}
-		children := n.Children()
-		buf = binary.AppendUvarint(buf, uint64(len(children)))
-		bw.Write(buf)
+		if _, err := bw.Write(buf); err != nil {
+			return err
+		}
 		for _, c := range children {
-			write(c)
+			if err := write(c); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := write(t.Root); err != nil {
+		return err
+	}
+	return bw.Flush()
+}
+
+// treeReader consumes a borrowed view of the reader's buffer. It advances the
+// underlying reader only when it needs more data.
+type treeReader struct {
+	reader *bufio.Reader
+	data   []byte
+}
+
+func (r *treeReader) fill(n int) {
+	r.reader.Discard(r.reader.Buffered() - len(r.data))
+	r.reader.Peek(n)
+	r.data, _ = r.reader.Peek(r.reader.Buffered())
+}
+
+func (r *treeReader) take(n int) []byte {
+	if len(r.data) < n {
+		r.fill(n)
+		if len(r.data) < n {
+			return nil
 		}
 	}
-	write(t.Root)
-	return bw.Flush()
+	p := r.data[:n]
+	r.data = r.data[n:]
+	return p
+}
+
+func (r *treeReader) uvarint() (uint64, bool) {
+	if len(r.data) != 0 && r.data[0] < 0x80 {
+		v := r.data[0]
+		r.data = r.data[1:]
+		return uint64(v), true
+	}
+	if len(r.data) < binary.MaxVarintLen64 {
+		r.fill(binary.MaxVarintLen64)
+	}
+	v, n := binary.Uvarint(r.data)
+	if n <= 0 {
+		return 0, false
+	}
+	r.data = r.data[n:]
+	return v, true
 }
 
 // Load reads a tree written by Save and returns it with its stamp.
 func Load(r io.Reader) (*Tree, uint64, error) {
 	br := bufio.NewReaderSize(r, 1<<20)
-	head := make([]byte, len(magic)+8)
-	if _, err := io.ReadFull(br, head); err != nil {
+	var head [len(magic) + 8]byte
+	if _, err := io.ReadFull(br, head[:]); err != nil {
 		return nil, 0, err
 	}
 	if string(head[:len(magic)]) != magic {
@@ -80,58 +145,63 @@ func Load(r io.Reader) (*Tree, uint64, error) {
 	stamp := binary.LittleEndian.Uint64(head[len(magic):])
 
 	var a arena
-	l := newLinks()
-	var name []byte
+	t := newTree(nil)
+	input := treeReader{reader: br}
+	input.data, _ = br.Peek(br.Buffered())
 	var read func(parent *Node) (*Node, error)
 	read = func(parent *Node) (*Node, error) {
-		kind, err := br.ReadByte()
-		if err != nil || kind > kindLink {
+		k := input.take(1)
+		if k == nil || k[0] > kindDirErrors {
 			return nil, errCorrupt
 		}
-		nameLen, err := binary.ReadUvarint(br)
-		if err != nil || nameLen > 1<<16 {
+		kind := k[0]
+		nameLen, ok := input.uvarint()
+		if !ok || nameLen == 0 || nameLen > 1<<16 {
 			return nil, errCorrupt
 		}
-		if uint64(cap(name)) < nameLen {
-			name = make([]byte, nameLen)
-		}
-		name = name[:nameLen]
-		if _, err := io.ReadFull(br, name); err != nil {
+		name := input.take(int(nameLen))
+		if name == nil {
 			return nil, errCorrupt
 		}
 		entryName := a.str(name)
-		if strings.ContainsRune(entryName, 0) {
-			return nil, errCorrupt
-		}
 		if parent == nil {
-			if !filepath.IsAbs(entryName) || filepath.Clean(entryName) != entryName {
+			if strings.IndexByte(entryName, 0) >= 0 || !filepath.IsAbs(entryName) || filepath.Clean(entryName) != entryName {
 				return nil, errCorrupt
 			}
-		} else if !filepath.IsLocal(entryName) || entryName == "." || strings.ContainsRune(entryName, filepath.Separator) {
+		} else if entryName == "." || entryName == ".." ||
+			strings.IndexByte(entryName, '/') >= 0 || strings.IndexByte(entryName, 0) >= 0 {
 			return nil, errCorrupt
 		}
 		n := a.node()
-		n.Name, n.Parent, n.IsDir = entryName, parent, kind == kindDir
+		n.Name, n.Parent, n.IsDir = entryName, parent, kind == kindDir || kind == kindDirErrors
 
-		v, err := binary.ReadUvarint(br)
-		if err != nil {
+		v, ok := input.uvarint()
+		if !ok {
 			return nil, errCorrupt
 		}
 		switch kind {
 		case kindFile:
-			n.size.Store(int64(v))
-			n.files.Store(1)
-			return n, nil
-		case kindLink:
-			ino, err := binary.ReadUvarint(br)
-			if err != nil {
-				return nil, errCorrupt
-			}
-			if l.add(ino, int64(v), n) {
+			if v != 0 {
 				n.size.Store(int64(v))
 			}
-			n.files.Store(1)
 			return n, nil
+		case kindLink:
+			ino, ok := input.uvarint()
+			if !ok {
+				return nil, errCorrupt
+			}
+			if t.links.add(ino, int64(v), n) {
+				n.size.Store(int64(v))
+			}
+			return n, nil
+		case kindDirErrors:
+			if v == 0 || v > 1<<32 {
+				return nil, errCorrupt
+			}
+			t.unreadable.set(n, int64(v))
+			if v, ok = input.uvarint(); !ok {
+				return nil, errCorrupt
+			}
 		}
 		if v > 1<<28 {
 			return nil, errCorrupt
@@ -159,5 +229,6 @@ func Load(r io.Reader) (*Tree, uint64, error) {
 	if err != nil {
 		return nil, 0, err
 	}
-	return &Tree{Root: root, links: l}, stamp, nil
+	t.Root = root
+	return t, stamp, nil
 }

@@ -9,11 +9,16 @@ package fsevents
 #include <stdlib.h>
 #include <string.h>
 
+// MAX_EVENTS bounds the memory a replay can take. How much change is worth an
+// incremental update is up to the caller, which can tell repeated events apart.
+#define MAX_EVENTS 500000
+
 typedef struct {
 	char **paths;
 	uint32_t *flags;
 	size_t n, cap;
 	int done;
+	int overflow;
 	dispatch_semaphore_t sem;
 } collector;
 
@@ -27,6 +32,11 @@ static void on_events(ConstFSEventStreamRef s, void *info, size_t num, void *eve
 		}
 		if (flags[i] & kFSEventStreamEventFlagHistoryDone) {
 			c->done = 1;
+			dispatch_semaphore_signal(c->sem);
+			return;
+		}
+		if (c->n == MAX_EVENTS) {
+			c->overflow = c->done = 1;
 			dispatch_semaphore_signal(c->sem);
 			return;
 		}
@@ -55,7 +65,7 @@ static int collect(const char *root, uint64_t since, double timeout, collector *
 	c->sem = dispatch_semaphore_create(0);
 
 	FSEventStreamRef stream = FSEventStreamCreate(NULL, on_events, &ctx, paths, since, 0.0,
-		kFSEventStreamCreateFlagNone);
+		kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagWatchRoot);
 	CFRelease(paths);
 	CFRelease(path);
 	if (!stream) {
@@ -69,7 +79,7 @@ static int collect(const char *root, uint64_t since, double timeout, collector *
 	if (FSEventStreamStart(stream)) {
 		long r = dispatch_semaphore_wait(c->sem,
 			dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout * NSEC_PER_SEC)));
-		rc = r == 0 ? 0 : -1;
+		rc = r == 0 && !c->overflow ? 0 : -1;
 		FSEventStreamStop(stream);
 	}
 	FSEventStreamInvalidate(stream);
@@ -103,7 +113,7 @@ var ErrFullRescan = errors.New("fsevents: history unavailable, full rescan neede
 // Now returns the current event id; changes after it can be asked for later.
 func Now() uint64 { return uint64(C.FSEventsGetCurrentEventId()) }
 
-// Since returns the directories under root that changed after event id since.
+// Since returns file and directory changes under root after event id since.
 // root must be a real path (no symlinks), as FSEvents reports real paths.
 func Since(root string, since uint64, timeout time.Duration) ([]scan.Change, error) {
 	croot := C.CString(root)
@@ -120,13 +130,42 @@ func Since(root string, since uint64, timeout time.Duration) ([]scan.Change, err
 	changes := make([]scan.Change, 0, len(paths))
 	for i := range paths {
 		f := flags[i]
-		if f&(C.kFSEventStreamEventFlagEventIdsWrapped|C.kFSEventStreamEventFlagRootChanged) != 0 {
+		if f&(C.kFSEventStreamEventFlagEventIdsWrapped|C.kFSEventStreamEventFlagRootChanged|
+			C.kFSEventStreamEventFlagUserDropped|C.kFSEventStreamEventFlagKernelDropped|
+			C.kFSEventStreamEventFlagMount|C.kFSEventStreamEventFlagUnmount) != 0 {
 			return nil, ErrFullRescan
 		}
-		changes = append(changes, scan.Change{
-			Path:      filepath.Clean(C.GoString(paths[i])),
-			Recursive: f&C.kFSEventStreamEventFlagMustScanSubDirs != 0,
-		})
+		path := filepath.Clean(C.GoString(paths[i]))
+		if f&C.kFSEventStreamEventFlagMustScanSubDirs != 0 {
+			changes = append(changes, scan.Change{Path: path, Recursive: true})
+			continue
+		}
+		const structural = C.kFSEventStreamEventFlagItemCreated | C.kFSEventStreamEventFlagItemRemoved |
+			C.kFSEventStreamEventFlagItemRenamed | C.kFSEventStreamEventFlagItemCloned
+		switch {
+		case f&(C.kFSEventStreamEventFlagItemIsFile|C.kFSEventStreamEventFlagItemIsSymlink) != 0:
+			const link = C.kFSEventStreamEventFlagItemIsSymlink | C.kFSEventStreamEventFlagItemIsHardlink |
+				C.kFSEventStreamEventFlagItemIsLastHardlink
+			const uncertain = C.kFSEventStreamEventFlagItemRemoved | C.kFSEventStreamEventFlagItemRenamed |
+				C.kFSEventStreamEventFlagItemCloned
+			// Historical records can include Created along with a later write.
+			// The scanner checks whether this path is already in its tree.
+			if f&(uncertain|link) == 0 {
+				changes = append(changes, scan.Change{Path: path, File: true})
+			} else {
+				changes = append(changes, scan.Change{Path: filepath.Dir(path)})
+			}
+		case f&C.kFSEventStreamEventFlagItemIsDir != 0 && f&structural != 0:
+			if path == root {
+				return nil, ErrFullRescan
+			}
+			changes = append(changes, scan.Change{Path: filepath.Dir(path)})
+			if f&(C.kFSEventStreamEventFlagItemCreated|C.kFSEventStreamEventFlagItemRenamed) != 0 {
+				changes = append(changes, scan.Change{Path: path, Recursive: true})
+			}
+		default:
+			changes = append(changes, scan.Change{Path: path})
+		}
 	}
 	return changes, nil
 }

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -121,5 +122,45 @@ func TestChildPath(t *testing.T) {
 		if got := childPath(tc.dir, tc.name); got != tc.want {
 			t.Errorf("childPath(%q, %q) = %q, want %q", tc.dir, tc.name, got, tc.want)
 		}
+	}
+}
+
+func TestRadixSortSizes(t *testing.T) {
+	values := []int64{4096, 1 << 52, 0, 4096, -1, 3 << 20, 512, -1 << 63, 1<<63 - 1}
+	entries := make([]SizedNode, len(values))
+	for i, size := range values {
+		entries[i] = SizedNode{Size: size}
+	}
+	slices.Sort(values)
+	for i, entry := range radixSortSizes(entries) {
+		if want := values[len(values)-1-i]; entry.Size != want {
+			t.Errorf("entry %d has size %d, want %d", i, entry.Size, want)
+		}
+	}
+}
+
+func TestScanWideDirectoryTotals(t *testing.T) {
+	root := t.TempDir()
+	const count = 2050
+	for i := range count {
+		write(t, filepath.Join(root, fmt.Sprint(i)), 1)
+	}
+	preview := make(chan struct{}, 1)
+	p := Progress{Preview: preview}
+	tree, err := Scan(context.Background(), root, &p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tree.Root.Files() != count || len(tree.Root.Children()) != count || p.Files.Load() != count {
+		t.Fatalf("files=%d children=%d progress=%d, want %d each",
+			tree.Root.Files(), len(tree.Root.Children()), p.Files.Load(), count)
+	}
+	if p.Bytes.Load() != tree.Root.Size() {
+		t.Fatalf("progress bytes=%d, want %d", p.Bytes.Load(), tree.Root.Size())
+	}
+	select {
+	case <-preview:
+	default:
+		t.Error("wide scan did not signal its preview")
 	}
 }

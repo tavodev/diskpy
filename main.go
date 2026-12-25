@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime/debug"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -34,8 +33,8 @@ type ui struct {
 	win      fyne.Window
 	root     string
 	current  *scan.Node
-	items    []*scan.Node // current's children, largest first, as last refreshed
-	total    int64        // current's size at the last refresh
+	items    []scan.SizedNode // current's children, largest first, as last refreshed
+	total    int64            // current's size at the last refresh
 	cancel   context.CancelFunc
 	scanning bool
 	rootNode *scan.Tree // last complete tree for root
@@ -124,9 +123,9 @@ func (u *ui) pickFolder() {
 	}, u.win)
 }
 
-// maxChanges is how many changed directories an incremental update handles
+// maxChangedDirs is how many changed directories an incremental update handles
 // before a full scan is likely faster.
-const maxChanges = 50_000
+const maxChangedDirs = 50_000
 
 // startScan shows the most recent tree for dir at once, from memory or the
 // on-disk cache, and brings it up to date with only the directories FSEvents
@@ -159,36 +158,50 @@ func (u *ui) startScan(dir string) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	u.cancel = cancel
-	var p scan.Progress
+	preview := make(chan struct{}, 1)
+	p := scan.Progress{Preview: preview}
 	var verb atomic.Pointer[string]
 	setVerb := func(v string) { verb.Store(&v) }
 	setVerb("Actualizando")
 	start := time.Now()
 	done := make(chan struct{})
+	showProgressTree := func() {
+		if root := p.Root.Load(); root != nil {
+			if u.current == nil {
+				u.navigate(root)
+			} else {
+				u.refreshView()
+			}
+		}
+	}
 
 	go func() {
 		t := time.NewTicker(100 * time.Millisecond)
 		defer t.Stop()
-		for tick := 1; ; tick++ {
+		tick := 0
+		earlyPreview := false
+		for {
 			select {
 			case <-done:
 				return
+			case <-preview:
+				earlyPreview = true
+				fyne.Do(func() {
+					if ctx.Err() == nil && u.scanning {
+						showProgressTree()
+					}
+				})
 			case <-t.C:
+				tick++
+				previewDue := tick == 1 && !earlyPreview || tick%5 == 0
 				fyne.Do(func() {
 					if ctx.Err() != nil || !u.scanning {
 						return
 					}
 					u.status.SetText(fmt.Sprintf("%s… %d archivos · %s · %.1fs",
 						*verb.Load(), p.Files.Load(), humanSize(p.Bytes.Load()), time.Since(start).Seconds()))
-					if tick > 1 && tick%5 != 0 { // partial results right away, then every 500ms
-						return
-					}
-					if u.current == nil {
-						if root := p.Root.Load(); root != nil {
-							u.navigate(root)
-						}
-					} else {
-						u.refreshView()
+					if previewDue { // partial results right away, then every 500ms
+						showProgressTree()
 					}
 				})
 			}
@@ -214,7 +227,7 @@ func (u *ui) startScan(dir string) {
 		var changes []scan.Change
 		if tree != nil {
 			changes, err = fsevents.Since(root, stamp, 10*time.Second)
-			if err != nil || len(changes) > maxChanges {
+			if err != nil || scan.ChangedDirs(changes) > maxChangedDirs {
 				tree = nil
 			}
 		}
@@ -234,11 +247,11 @@ func (u *ui) startScan(dir string) {
 			return // superseded by a newer run
 		}
 		elapsed := time.Since(start)
-		if err == nil {
+		treeChanged := changes == nil || p.Changed.Load()
+		// A replay that leaves the tree intact can keep the existing snapshot.
+		if err == nil && treeChanged {
 			saveCache(tree, id)
 		}
-		// Hand back scan garbage and any previous tree to the OS.
-		defer debug.FreeOSMemory()
 		fyne.Do(func() {
 			if ctx.Err() != nil {
 				return
@@ -251,14 +264,14 @@ func (u *ui) startScan(dir string) {
 			u.rootNode, u.stamp = tree, id
 			how := fmt.Sprintf("escaneo completo en %.2fs", elapsed.Seconds())
 			if changes != nil {
-				how = fmt.Sprintf("actualizado en %.2fs (%d carpetas cambiadas)", elapsed.Seconds(), len(changes))
+				how = fmt.Sprintf("actualizado en %.2fs (%d rutas cambiadas)", elapsed.Seconds(), len(changes))
 			}
 			u.summary = fmt.Sprintf("%d archivos · %s · %s · %d sin acceso",
-				tree.Root.Files(), humanSize(tree.Root.Size()), how, p.Errors.Load())
+				tree.Root.Files(), humanSize(tree.Root.Size()), how, tree.Errors())
 			u.status.SetText(u.summary)
 			if u.current == nil || !inTree(u.current, tree) {
 				u.navigate(tree.Root)
-			} else {
+			} else if treeChanged {
 				u.refreshView() // keep wherever the user browsed to
 			}
 		})
@@ -281,7 +294,7 @@ func (u *ui) clearView() {
 	u.back.Disable()
 	u.list.UnselectAll()
 	u.list.Refresh()
-	u.tree.SetNode(nil)
+	u.tree.SetNode(nil, nil, 0)
 	u.showPath()
 }
 
@@ -317,10 +330,9 @@ func (u *ui) navigate(n *scan.Node) {
 
 // refreshView re-reads the current node, which grows while a scan runs.
 func (u *ui) refreshView() {
-	u.items = u.current.Sorted()
-	u.total = u.current.Size()
+	u.items, u.total = u.current.SortedEntries()
 	u.list.Refresh()
-	u.tree.SetNode(u.current)
+	u.tree.SetNode(u.current, u.items, u.total)
 }
 
 func (u *ui) hover(n *scan.Node) {
@@ -443,7 +455,8 @@ func newRow(onOpen func(*scan.Node), onMenu func(*scan.Node, fyne.Position)) fyn
 }
 
 func (u *ui) updateRow(id widget.ListItemID, o fyne.CanvasObject) {
-	n := u.items[id]
+	entry := u.items[id]
+	n := entry.Node
 	r := o.(*row)
 	r.node = n
 	name := r.content.Objects[0].(*widget.Label)
@@ -458,9 +471,9 @@ func (u *ui) updateRow(id widget.ListItemID, o fyne.CanvasObject) {
 	} else {
 		icon.SetResource(theme.FileIcon())
 	}
-	size.SetText(humanSize(n.Size()))
+	size.SetText(humanSize(entry.Size))
 	if u.total > 0 {
-		bar.SetValue(min(1, float64(n.Size())/float64(u.total)))
+		bar.SetValue(min(1, float64(entry.Size)/float64(u.total)))
 	} else {
 		bar.SetValue(0)
 	}

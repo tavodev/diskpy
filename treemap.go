@@ -43,8 +43,10 @@ type Treemap struct {
 	OnHover func(*scan.Node)                // nil when the pointer leaves
 	OnMenu  func(*scan.Node, fyne.Position) // right click, at a canvas position
 
-	node *scan.Node
-	hits []hit // painted order: parents before their children
+	node     *scan.Node
+	children []scan.SizedNode
+	total    int64
+	hits     []hit // painted order: parents before their children
 }
 
 func NewTreemap() *Treemap {
@@ -53,8 +55,8 @@ func NewTreemap() *Treemap {
 	return t
 }
 
-func (t *Treemap) SetNode(n *scan.Node) {
-	t.node = n
+func (t *Treemap) SetNode(n *scan.Node, children []scan.SizedNode, total int64) {
+	t.node, t.children, t.total = n, children, total
 	t.Refresh()
 }
 
@@ -122,6 +124,9 @@ func (t *Treemap) build(size fyne.Size) []fyne.CanvasObject {
 		t.hits = append(t.hits, hit{r, n})
 	}
 	addLabel := func(r treemap.Rect, text string, style fyne.TextStyle) {
+		if len(objs) >= maxObjects {
+			return
+		}
 		if lbl := fitLabel(text, r, style); lbl != nil {
 			objs = append(objs, lbl)
 		}
@@ -129,58 +134,55 @@ func (t *Treemap) build(size fyne.Size) []fyne.CanvasObject {
 	bold := fyne.TextStyle{Bold: true}
 
 	bounds := treemap.Rect{W: float64(size.Width), H: float64(size.Height)}
-	children := t.node.Sorted()
-	for i, r := range squarify(children, bounds) {
+	treemap.Walk(t.children, nodeWeight, float64(t.total), bounds, 1, func(i int, r treemap.Rect) bool {
 		if len(objs) >= maxObjects {
-			break
+			return false
 		}
 		if r.W < 1 || r.H < 1 {
-			continue
+			return true
 		}
-		c := children[i]
+		entry := t.children[i]
+		c := entry.Node
 		base := fileColor
 		if c.IsDir {
 			base = palette[i%len(palette)]
 		}
 		addRect(r, base, c)
-
-		label := c.Name + "  " + humanSize(c.Size())
-		if !c.IsDir || r.W < nestMinSide || r.H < nestMinSide {
-			addLabel(r, label, bold)
-			continue
+		if len(objs) >= maxObjects {
+			return false
 		}
-		grand := c.Sorted()
-		if len(grand) == 0 {
+
+		label := c.Name + "  " + humanSize(entry.Size)
+		if !c.IsDir || r.W < nestMinSide || r.H < nestMinSide || len(c.Children()) == 0 {
 			addLabel(r, label, bold)
-			continue
+			return true
 		}
 		addLabel(treemap.Rect{X: r.X, Y: r.Y, W: r.W, H: headerHeight}, label, bold)
 		inner := treemap.Rect{X: r.X + 2, Y: r.Y + headerHeight, W: r.W - 4, H: r.H - headerHeight - 2}
-		for j, cr := range squarify(grand, inner) {
+		grand, total := c.SortedEntries()
+		treemap.Walk(grand, nodeWeight, float64(total), inner, 4, func(j int, cr treemap.Rect) bool {
 			if len(objs) >= maxObjects {
-				break
+				return false
 			}
 			if cr.W < 2 || cr.H < 2 {
-				continue
+				return true
 			}
-			gc := grand[j]
+			gc := grand[j].Node
 			fill := lighten(base, 0.25+0.15*float64(j%3))
 			if !gc.IsDir {
 				fill = lighten(base, 0.6)
 			}
 			addRect(cr, fill, gc)
 			addLabel(cr, gc.Name, fyne.TextStyle{})
-		}
-	}
+			return true
+		})
+		return true
+	})
 	return objs
 }
 
-func squarify(nodes []*scan.Node, r treemap.Rect) []treemap.Rect {
-	values := make([]float64, len(nodes))
-	for i, n := range nodes {
-		values[i] = float64(n.Size())
-	}
-	return treemap.Squarify(values, r)
+func nodeWeight(n scan.SizedNode) float64 {
+	return float64(n.Size)
 }
 
 // fitLabel returns a text object that fits inside r, or nil if none does.

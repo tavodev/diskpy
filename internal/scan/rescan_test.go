@@ -97,6 +97,78 @@ func TestRescan(t *testing.T) {
 	}
 }
 
+func TestDirectoryLookupAfterRelist(t *testing.T) {
+	root := t.TempDir()
+	for i := range 64 {
+		write(t, filepath.Join(root, fmt.Sprint("d", i), "file"), 1)
+	}
+	tree := mustScan(t, root)
+	lookups := make(directoryLookups)
+	for i := range 5 {
+		path := filepath.Join(root, fmt.Sprint("d", i))
+		if n, exact := lookups.find(tree.Root, path); !exact || n.Path() != path {
+			t.Fatalf("lookup %q returned %q (exact = %v)", path, n.Path(), exact)
+		}
+	}
+
+	oldPath := filepath.Join(root, "d0")
+	newPath := filepath.Join(root, "renamed")
+	if err := os.Rename(oldPath, newPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := Rescan(context.Background(), tree, []Change{{Path: root}}, &Progress{}); err != nil {
+		t.Fatal(err)
+	}
+	if n, exact := lookups.find(tree.Root, oldPath); exact || n != tree.Root {
+		t.Errorf("old directory resolved to %q (exact = %v)", n.Path(), exact)
+	}
+	if n, exact := lookups.find(tree.Root, newPath); !exact || n.Path() != newPath {
+		t.Errorf("new directory resolved to %q (exact = %v)", n.Path(), exact)
+	}
+}
+
+func TestRescanFileInPlace(t *testing.T) {
+	root := fixture(t)
+	tree := mustScan(t, root)
+	path := filepath.Join(root, "a", "x")
+	parent, _ := make(directoryLookups).find(tree.Root, filepath.Dir(path))
+	var file *Node
+	for _, n := range parent.Children() {
+		if n.Name == "x" {
+			file = n
+		}
+	}
+	if file == nil {
+		t.Fatal("file missing from the scan")
+	}
+	write(t, path, 90000)
+	event := Change{Path: path, File: true}
+	for _, changed := range []bool{true, false} {
+		var p Progress
+		if err := Rescan(context.Background(), tree, []Change{event, event}, &p); err != nil {
+			t.Fatal(err)
+		}
+		if p.Files.Load() != 1 || p.Changed.Load() != changed || !slices.Contains(parent.Children(), file) {
+			t.Fatalf("in-place update processed %d files, changed=%v, want changed=%v",
+				p.Files.Load(), p.Changed.Load(), changed)
+		}
+		if got, want := dump(tree.Root), dump(mustScan(t, root).Root); got != want {
+			t.Fatalf("updated tree differs from a fresh scan\ngot:\n%s\nwant:\n%s", got, want)
+		}
+	}
+
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(path, "nested"), 400)
+	if err := Rescan(context.Background(), tree, []Change{event}, &Progress{}); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := dump(tree.Root), dump(mustScan(t, root).Root); got != want {
+		t.Fatalf("fallback tree differs from a fresh scan\ngot:\n%s\nwant:\n%s", got, want)
+	}
+}
+
 func TestSaveLoad(t *testing.T) {
 	tree := mustScan(t, fixture(t))
 	var buf bytes.Buffer
