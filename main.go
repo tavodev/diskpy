@@ -19,7 +19,6 @@ import (
 	"fyne.io/fyne/v2/widget"
 
 	"github.com/tavodev/diskpy/internal/finder"
-	"github.com/tavodev/diskpy/internal/fsevents"
 	"github.com/tavodev/diskpy/internal/scan"
 )
 
@@ -123,10 +122,6 @@ func (u *ui) pickFolder() {
 	}, u.win)
 }
 
-// maxChangedDirs is how many changed directories an incremental update handles
-// before a full scan is likely faster.
-const maxChangedDirs = 50_000
-
 // startScan shows the most recent tree for dir at once, from memory or the
 // on-disk cache, and brings it up to date with only the directories FSEvents
 // reports as changed. Without a usable tree or history it does a full scan.
@@ -145,10 +140,8 @@ func (u *ui) startScan(dir string) {
 	u.root = root
 	fyne.CurrentApp().Preferences().SetString(lastRootKey, root)
 
-	// A tree is owned by the run updating it; a cancelled run may still be
-	// touching its tree, so only a finished one is reused.
 	tree, stamp := u.rootNode, u.stamp
-	if tree == nil || tree.Root.Name != root || u.scanning {
+	if !reusable(tree, root, u.scanning) {
 		tree = nil
 		u.clearView()
 	}
@@ -210,30 +203,16 @@ func (u *ui) startScan(dir string) {
 
 	go func() {
 		defer close(done)
-		tree, stamp := tree, stamp // owned by this goroutine from here on
+		plan := systemPlanner.plan(root, tree, stamp, func(cached *scan.Tree) {
+			fyne.Do(func() {
+				if ctx.Err() == nil {
+					u.navigate(cached.Root)
+				}
+			})
+		})
+		tree := plan.tree // owned by this goroutine from here on
 		var err error
-		if tree == nil {
-			if tree, stamp, err = loadCache(root); err == nil {
-				cached := tree.Root
-				fyne.Do(func() {
-					if ctx.Err() == nil {
-						u.navigate(cached)
-					}
-				})
-			}
-		}
-
-		id := fsevents.Now()
-		var changes []scan.Change
-		if tree != nil {
-			changes, err = fsevents.Since(root, stamp, 10*time.Second)
-			if err != nil || scan.ChangedDirs(changes) > maxChangedDirs {
-				tree = nil
-			}
-		}
-		if tree != nil {
-			err = scan.Rescan(ctx, tree, changes, &p)
-		} else {
+		if plan.full() {
 			setVerb("Escaneando")
 			fyne.Do(func() {
 				if ctx.Err() == nil {
@@ -241,16 +220,17 @@ func (u *ui) startScan(dir string) {
 				}
 			})
 			tree, err = scan.Scan(ctx, root, &p)
-			changes = nil
+		} else {
+			err = scan.Rescan(ctx, tree, plan.changes, &p)
 		}
 		if ctx.Err() != nil {
 			return // superseded by a newer run
 		}
 		elapsed := time.Since(start)
-		treeChanged := changes == nil || p.Changed.Load()
+		treeChanged := plan.full() || p.Changed.Load()
 		// A replay that leaves the tree intact can keep the existing snapshot.
 		if err == nil && treeChanged {
-			saveCache(tree, id)
+			saveCache(tree, plan.stamp)
 		}
 		fyne.Do(func() {
 			if ctx.Err() != nil {
@@ -261,10 +241,10 @@ func (u *ui) startScan(dir string) {
 				u.status.SetText("Error: " + err.Error())
 				return
 			}
-			u.rootNode, u.stamp = tree, id
+			u.rootNode, u.stamp = tree, plan.stamp
 			how := fmt.Sprintf("escaneo completo en %.2fs", elapsed.Seconds())
-			if changes != nil {
-				how = fmt.Sprintf("actualizado en %.2fs (%d rutas cambiadas)", elapsed.Seconds(), len(changes))
+			if !plan.full() {
+				how = fmt.Sprintf("actualizado en %.2fs (%d rutas cambiadas)", elapsed.Seconds(), len(plan.changes))
 			}
 			u.summary = fmt.Sprintf("%d archivos · %s · %s · %d sin acceso",
 				tree.Root.Files(), humanSize(tree.Root.Size()), how, tree.Errors())
