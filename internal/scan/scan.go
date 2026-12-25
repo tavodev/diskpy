@@ -174,6 +174,7 @@ type entry struct {
 	size         int64 // allocated bytes (files only)
 	ino          uint64
 	nlink        uint32
+	sharing      sharing // only if the scanner asks for it
 }
 
 type job struct {
@@ -185,6 +186,7 @@ type scanner struct {
 	ctx      context.Context
 	progress *Progress
 	dev      uint64
+	sharing  bool // read how files share blocks, which is several times slower
 
 	// Pending directories, used as a stack so the walk stays depth-first and
 	// the queue stays small.

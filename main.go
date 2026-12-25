@@ -381,8 +381,15 @@ func (u *ui) confirmTrash(n *scan.Node) {
 	if n.IsDir {
 		kind = fmt.Sprintf("la carpeta (%d archivos)", n.Files())
 	}
-	msg := fmt.Sprintf("Se moverá %s «%s» a la Papelera.\nOcupa %s.", kind, n.Name, humanSize(n.Size()))
-	dialog.ShowConfirm("¿Mover a la Papelera?", msg, func(ok bool) {
+	size, path := n.Size(), n.Path()
+	msg := widget.NewLabel(fmt.Sprintf("Se moverá %s «%s» a la Papelera.\nOcupa %s.", kind, n.Name, humanSize(size)))
+	msg.Alignment = fyne.TextAlignCenter
+	msg.Wrapping = fyne.TextWrapWord // names can be long
+	freed := widget.NewLabel("Calculando cuánto espacio se liberará…\n")
+	freed.Alignment = fyne.TextAlignCenter
+	ctx, cancel := context.WithCancel(context.Background())
+	confirm := dialog.NewCustomConfirm("¿Mover a la Papelera?", "Mover", "Cancelar", container.NewVBox(msg, freed), func(ok bool) {
+		cancel()
 		if !ok {
 			return
 		}
@@ -391,7 +398,7 @@ func (u *ui) confirmTrash(n *scan.Node) {
 			dialog.ShowInformation("No se movió nada", "El escaneo cambió mientras confirmabas. Inténtalo de nuevo cuando termine.", u.win)
 			return
 		}
-		if err := finder.Trash(n.Path()); err != nil {
+		if err := finder.Trash(path); err != nil {
 			dialog.ShowError(err, u.win)
 			return
 		}
@@ -403,6 +410,31 @@ func (u *ui) confirmTrash(n *scan.Node) {
 			n.Name, humanSize(size), humanSize(tree.Root.Size()))
 		u.status.SetText(u.summary)
 	}, u.win)
+	confirm.Resize(fyne.NewSize(480, 0)) // as tall as it needs
+	confirm.Show()
+	go func() {
+		free, err := scan.Freeable(ctx, path)
+		fyne.Do(func() {
+			if ctx.Err() == nil {
+				freed.SetText(freedText(size, free, err))
+			}
+		})
+	}()
+}
+
+// freedText tells how much of an entry that takes up size emptying the Trash
+// can free. It always has two lines, so the dialog keeps its size.
+func freedText(size, free int64, err error) string {
+	switch {
+	case err != nil:
+		return "No se pudo calcular cuánto espacio se liberará.\n"
+	case free >= size:
+		return fmt.Sprintf("Al vaciar la Papelera se liberarán hasta %s.\n", humanSize(free))
+	case free == 0:
+		return "Vaciar la Papelera no liberará espacio:\notras copias comparten los mismos datos."
+	default:
+		return fmt.Sprintf("Al vaciar la Papelera se liberarán hasta %s.\nEl resto son datos compartidos entre copias.", humanSize(free))
+	}
 }
 
 // inTree reports whether n is still part of t.

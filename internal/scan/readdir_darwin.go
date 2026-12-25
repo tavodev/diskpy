@@ -5,6 +5,7 @@ package scan
 #cgo nocallback bulk
 #cgo nocallback regular_file_size
 #include <sys/attr.h>
+#include <sys/stat.h>
 #include <sys/vnode.h>
 #include <errno.h>
 #include <stdlib.h>
@@ -12,14 +13,24 @@ package scan
 
 // bulk fills buf with packed attributes for the next batch of entries in the
 // directory fd. It returns the entry count, 0 at the end, or -errno.
-static int bulk(int fd, void *buf, size_t size) {
+static int bulk(int fd, void *buf, size_t size, int sharing) {
 	struct attrlist al = {0};
 	al.bitmapcount = ATTR_BIT_MAP_COUNT;
 	al.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_ERROR |
 		ATTR_CMN_OBJTYPE | ATTR_CMN_FILEID;
 	al.dirattr = ATTR_DIR_MOUNTSTATUS;
 	al.fileattr = ATTR_FILE_LINKCOUNT | ATTR_FILE_ALLOCSIZE;
-	int n = getattrlistbulk(fd, &al, buf, size, 0);
+	uint64_t options = 0;
+	if (sharing) {
+		al.forkattr = ATTR_CMNEXT_PRIVATESIZE | ATTR_CMNEXT_CLONEID |
+			ATTR_CMNEXT_EXT_FLAGS | ATTR_CMNEXT_CLONE_REFCNT;
+		options = FSOPT_ATTR_CMN_EXTENDED;
+	}
+	int n = getattrlistbulk(fd, &al, buf, size, options);
+	if (n < 0 && errno == EINVAL && sharing) { // a macOS without clone counts
+		al.forkattr &= ~ATTR_CMNEXT_CLONE_REFCNT;
+		n = getattrlistbulk(fd, &al, buf, size, options);
+	}
 	return n < 0 ? -errno : n;
 }
 
@@ -85,12 +96,16 @@ func (s *scanner) readDir(path string, fn func(entry)) (skipped int64, err error
 	bp := bufPool.Get().(*[]byte)
 	defer bufPool.Put(bp)
 	buf := *bp
+	var sharing C.int
+	if s.sharing {
+		sharing = 1
+	}
 
 	for {
 		if err := s.ctx.Err(); err != nil {
 			return skipped, err
 		}
-		n := C.bulk(C.int(fd), unsafe.Pointer(&buf[0]), C.size_t(len(buf)))
+		n := C.bulk(C.int(fd), unsafe.Pointer(&buf[0]), C.size_t(len(buf)), sharing)
 		if n < 0 {
 			return skipped, syscall.Errno(-n)
 		}
@@ -111,12 +126,14 @@ func (s *scanner) readDir(path string, fn func(entry)) (skipped int64, err error
 }
 
 // parseEntry decodes one packed record. Fields appear only when set in the
-// returned attribute set, in the order: error, then common, dir, file attrs.
+// returned attribute set, in the order: error, then common, dir, file and
+// extended attrs.
 func parseEntry(b []byte) (e entry, ok bool) {
 	common := le.Uint32(b[4:])
 	dirAttrs := le.Uint32(b[12:])
 	fileAttrs := le.Uint32(b[16:])
-	p := 4 + 20 // length + attribute_set_t
+	extAttrs := le.Uint32(b[20:]) // zero unless sharing was asked for
+	p := 4 + 20                   // length + attribute_set_t
 
 	if common&C.ATTR_CMN_ERROR != 0 {
 		if le.Uint32(b[p:]) != 0 {
@@ -148,6 +165,32 @@ func parseEntry(b []byte) (e entry, ok bool) {
 	}
 	if fileAttrs&C.ATTR_FILE_ALLOCSIZE != 0 {
 		e.size = int64(le.Uint64(b[p:]))
+		p += 8
+	}
+	if extAttrs != 0 {
+		e.sharing = parseSharing(b[p:], extAttrs)
 	}
 	return e, len(e.name) > 0
+}
+
+func parseSharing(b []byte, attrs uint32) (sh sharing) {
+	p := 0
+	if attrs&C.ATTR_CMNEXT_PRIVATESIZE != 0 {
+		sh.private = int64(le.Uint64(b[p:]))
+		p += 8
+	}
+	if attrs&C.ATTR_CMNEXT_CLONEID != 0 {
+		sh.cloneID = le.Uint64(b[p:])
+		p += 8
+	}
+	if attrs&C.ATTR_CMNEXT_EXT_FLAGS != 0 {
+		// Without this flag the private size means little: it leaves out
+		// resource forks, where compressed files keep their data.
+		sh.shared = le.Uint64(b[p:])&C.EF_MAY_SHARE_BLOCKS != 0
+		p += 8
+	}
+	if attrs&C.ATTR_CMNEXT_CLONE_REFCNT != 0 {
+		sh.clones = le.Uint32(b[p:])
+	}
+	return sh
 }
