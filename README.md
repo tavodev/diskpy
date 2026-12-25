@@ -8,7 +8,7 @@ diskpy is a macOS disk usage analyzer built with Go and [Fyne](https://fyne.io).
 
 ## Build from source
 
-Requirements are macOS 13 Ventura or later, [Go 1.27.4](https://go.dev/dl/) or later, and the Xcode command line tools (`xcode-select --install`).
+Requirements are macOS 13 Ventura or later, [Go 1.27.5](https://go.dev/dl/) or later, and the Xcode command line tools (`xcode-select --install`).
 
 ```sh
 git clone https://github.com/tavodev/diskpy.git
