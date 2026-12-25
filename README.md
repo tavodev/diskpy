@@ -21,11 +21,11 @@ open build/diskpy.app
 
 ## Scan a disk or folder
 
-The interface is in Spanish. Choose **Carpeta** to scan a folder or a mounted volume, **Disco** to scan from `/`, and **Escanear** to refresh the selected location. Click a folder to drill down.
+The interface is in Spanish. Choose **Carpeta** to scan a folder or a mounted volume, **Disco** to scan from `/`, and **Escanear** to refresh the selected location. **Escaneo completo** reads it again from scratch, ignoring earlier results. Click a folder to drill down.
 
-diskpy measures allocated file bytes, counts hard-linked data once per scan, and skips symlinks when descending directories. A full scan stays on the selected filesystem. To include protected folders, grant diskpy Full Disk Access in **System Settings → Privacy & Security**. The status line shows how many entries or directories the scan could not read.
+diskpy measures allocated file bytes, counts hard-linked data once per scan, and skips symlinks when descending directories. A full scan stays on the selected filesystem. To include protected folders, grant diskpy Full Disk Access in **System Settings → Privacy & Security**. The status line shows how many entries or directories the scan could not read. After granting access, choose **Escaneo completo**, which also appears next to that count: a normal refresh doesn't notice the new permission.
 
-Scan results, including file and directory names, are cached locally in `~/Library/Caches/diskpy`. To start fresh after changing disk access permissions, quit diskpy, delete that cache folder, and reopen the app.
+Scan results, including file and directory names, are cached locally in `~/Library/Caches/diskpy`.
 
 ## Development
 

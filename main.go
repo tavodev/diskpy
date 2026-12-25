@@ -42,6 +42,8 @@ type ui struct {
 	pathLabel *widget.Label
 	status    *widget.Label
 	activity  *widget.ProgressBarInfinite // shown while scanning
+	retry     *widget.Button              // full scan, offered when some entries could not be read
+	bottom    *fyne.Container             // status bar
 	list      *widget.List
 	back      *widget.Button
 	tree      *Treemap
@@ -86,6 +88,9 @@ func (u *ui) build() fyne.CanvasObject {
 	pick := widget.NewButtonWithIcon("Carpeta", theme.FolderOpenIcon(), u.pickFolder)
 	run := widget.NewButtonWithIcon("Escanear", theme.ViewRefreshIcon(), func() { u.startScan(u.root) })
 	run.Importance = widget.HighImportance
+	full := widget.NewButton("Escaneo completo", u.fullScan)
+	u.retry = widget.NewButton("Escaneo completo", u.fullScan)
+	u.retry.Hide()
 
 	u.list = widget.NewList(u.rowCount, func() fyne.CanvasObject { return newRow(u.open, u.showMenu) }, u.updateRow)
 
@@ -97,12 +102,14 @@ func (u *ui) build() fyne.CanvasObject {
 	split := container.NewHSplit(u.list, u.tree)
 	split.Offset = 0.35
 
-	top := container.NewBorder(nil, nil, u.back, container.NewHBox(copyPath, disk, pick, run), u.pathLabel)
+	top := container.NewBorder(nil, nil, u.back, container.NewHBox(copyPath, disk, pick, full, run), u.pathLabel)
 	u.activity = widget.NewProgressBarInfinite()
 	u.activity.Stop()
 	u.activity.Hide()
-	bottom := container.NewBorder(nil, nil, nil, container.NewCenter(container.NewGridWrap(fyne.NewSize(120, 6), u.activity)), u.status)
-	return container.NewBorder(top, bottom, nil, nil, split)
+	// Never shown at the same time, so they share the corner.
+	corner := container.NewStack(container.NewCenter(container.NewGridWrap(fyne.NewSize(120, 6), u.activity)), u.retry)
+	u.bottom = container.NewBorder(nil, nil, nil, corner, u.status)
+	return container.NewBorder(top, u.bottom, nil, nil, split)
 }
 
 func (u *ui) showPath() {
@@ -125,7 +132,13 @@ func (u *ui) pickFolder() {
 // startScan shows the most recent tree for dir at once, from memory or the
 // on-disk cache, and brings it up to date with only the directories FSEvents
 // reports as changed. Without a usable tree or history it does a full scan.
-func (u *ui) startScan(dir string) {
+func (u *ui) startScan(dir string) { u.scan(dir, false) }
+
+// fullScan reads the current folder again from scratch, ignoring the tree in
+// memory and the on-disk cache.
+func (u *ui) fullScan() { u.scan(u.root, true) }
+
+func (u *ui) scan(dir string, full bool) {
 	root, err := filepath.EvalSymlinks(dir) // FSEvents reports real paths
 	if err == nil {
 		root, err = filepath.Abs(root)
@@ -141,12 +154,13 @@ func (u *ui) startScan(dir string) {
 	fyne.CurrentApp().Preferences().SetString(lastRootKey, root)
 
 	tree, stamp := u.rootNode, u.stamp
-	if !reusable(tree, root, u.scanning) {
+	if full || !reusable(tree, root, u.scanning) {
 		tree = nil
 		u.clearView()
 	}
 	u.rootNode = nil
 	u.setScanning(true)
+	u.offerRetry()
 	u.summary = ""
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -203,15 +217,16 @@ func (u *ui) startScan(dir string) {
 
 	go func() {
 		defer close(done)
-		plan := systemPlanner.plan(root, tree, stamp, func(cached *scan.Tree) {
-			fyne.Do(func() {
-				if ctx.Err() == nil {
-					u.navigate(cached.Root)
-				}
+		plan := systemPlanner.fullScan()
+		if !full {
+			plan = systemPlanner.plan(root, tree, stamp, func(cached *scan.Tree) {
+				fyne.Do(func() {
+					if ctx.Err() == nil {
+						u.navigate(cached.Root)
+					}
+				})
 			})
-		})
-		tree := plan.tree // owned by this goroutine from here on
-		var err error
+		}
 		if plan.full() {
 			setVerb("Escaneando")
 			fyne.Do(func() {
@@ -219,10 +234,8 @@ func (u *ui) startScan(dir string) {
 					u.clearView() // drop the stale cached view; the new tree shows up live
 				}
 			})
-			tree, err = scan.Scan(ctx, root, &p)
-		} else {
-			err = scan.Rescan(ctx, tree, plan.changes, &p)
 		}
+		tree, err := plan.run(ctx, root, &p) // owned by this goroutine until it's done
 		if ctx.Err() != nil {
 			return // superseded by a newer run
 		}
@@ -242,6 +255,7 @@ func (u *ui) startScan(dir string) {
 				return
 			}
 			u.rootNode, u.stamp = tree, plan.stamp
+			u.offerRetry()
 			how := fmt.Sprintf("escaneo completo en %.2fs", elapsed.Seconds())
 			if !plan.full() {
 				how = fmt.Sprintf("actualizado en %.2fs (%d rutas cambiadas)", elapsed.Seconds(), len(plan.changes))
@@ -267,6 +281,17 @@ func (u *ui) setScanning(on bool) {
 		u.activity.Stop()
 		u.activity.Hide()
 	}
+}
+
+// offerRetry shows the full scan next to the count of unreadable entries, if
+// the last result has any.
+func (u *ui) offerRetry() {
+	if u.rootNode != nil && u.rootNode.Errors() > 0 {
+		u.retry.Show()
+	} else {
+		u.retry.Hide()
+	}
+	u.bottom.Refresh() // make room for it
 }
 
 func (u *ui) clearView() {
@@ -373,6 +398,7 @@ func (u *ui) confirmTrash(n *scan.Node) {
 		size := n.Size()
 		tree.Remove(n)
 		u.refreshView()
+		u.offerRetry()
 		u.summary = fmt.Sprintf("«%s» movido a la Papelera (%s) · total %s",
 			n.Name, humanSize(size), humanSize(tree.Root.Size()))
 		u.status.SetText(u.summary)

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"time"
 
 	"github.com/tavodev/diskpy/internal/fsevents"
@@ -19,6 +20,15 @@ type plan struct {
 }
 
 func (p plan) full() bool { return p.tree == nil }
+
+// run carries out p for root and returns the resulting tree, which is p.tree
+// itself after an incremental update.
+func (p plan) run(ctx context.Context, root string, progress *scan.Progress) (*scan.Tree, error) {
+	if p.full() {
+		return scan.Scan(ctx, root, progress)
+	}
+	return p.tree, scan.Rescan(ctx, p.tree, p.changes, progress)
+}
 
 // planner decides between an incremental update and a full scan. Its fields are
 // where it gets the saved tree and the history of changes from.
@@ -43,9 +53,7 @@ func (pl planner) plan(root string, tree *scan.Tree, stamp uint64, onCached func
 		}
 	}
 
-	// Taken before reading the history or the disk, so a change made meanwhile
-	// is seen again next time instead of missed.
-	p := plan{stamp: pl.now()}
+	p := pl.fullScan()
 	if tree == nil {
 		return p
 	}
@@ -55,6 +63,14 @@ func (pl planner) plan(root string, tree *scan.Tree, stamp uint64, onCached func
 	}
 	p.tree, p.changes = tree, changes
 	return p
+}
+
+// fullScan plans a scan that ignores any earlier tree. It is the only way to see
+// folders that became readable, as granting disk access leaves no history.
+func (pl planner) fullScan() plan {
+	// Taken before reading the history or the disk, so a change made meanwhile
+	// is seen again next time instead of missed.
+	return plan{stamp: pl.now()}
 }
 
 // reusable reports whether tree, the last one shown, can be the starting point
