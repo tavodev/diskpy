@@ -7,7 +7,10 @@ CGO_CXXFLAGS ?= -O2 -g
 CGO_LDFLAGS  ?= -O2 -g
 TARGET_FLAG  := -mmacosx-version-min=$(MIN_MACOS)
 
-.PHONY: build app run test test-integration clean
+STATICCHECK := honnef.co/go/tools/cmd/staticcheck@v0.8.2
+GOVULNCHECK := golang.org/x/vuln/cmd/govulncheck@v1.11.0
+
+.PHONY: build app run test test-integration check clean
 
 build:
 	go build -o diskpy .
@@ -38,6 +41,17 @@ test:
 
 test-integration:
 	go test -race ./...
+
+# check runs everything expected to pass before pushing. The linters are fetched
+# on first use, and govulncheck queries the Go vulnerability database.
+check:
+	@files=$$(gofmt -l .) || exit 1; \
+	if [ -n "$$files" ]; then echo "Run gofmt -w on:"; echo "$$files"; exit 1; fi
+	go vet ./...
+	GOOS=linux CGO_ENABLED=0 go vet ./internal/scan
+	go run $(STATICCHECK) ./...
+	$(MAKE) test
+	go run $(GOVULNCHECK) ./...
 
 clean:
 	rm -rf build diskpy

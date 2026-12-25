@@ -31,6 +31,7 @@ Scan results, including file and directory names, are cached locally in `~/Libra
 
 ```sh
 make test                         # tests with Go's race detector
+make check                        # formatting, vet, staticcheck, tests and govulncheck
 make test-integration             # also exercises the macOS Trash and FSEvents journal
 go run ./cmd/bench -n 3 /path/to/folder
 ```
