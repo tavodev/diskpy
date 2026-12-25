@@ -54,6 +54,13 @@ func sameTotals(t *testing.T, got *Tree, root string) {
 	if linked := len(got.links.inodes); counted != linked {
 		t.Errorf("%d hard-linked paths counted, want %d", counted, linked)
 	}
+	paths := 0
+	for _, in := range got.links.inodes {
+		paths += len(in.nodes)
+	}
+	if tracked := len(got.links.byNode); tracked != paths {
+		t.Errorf("%d paths tracked by node, %d by inode", tracked, paths)
+	}
 }
 
 func TestRescanLinks(t *testing.T) {
@@ -92,6 +99,66 @@ func TestRescanLinks(t *testing.T) {
 					t.Fatal(err)
 				}
 				sameTotals(t, tree, root)
+			}
+		})
+	}
+}
+
+// A file scanned with one link isn't tracked, so an update that only sees its
+// new link has to find it.
+func TestRescanFirstLink(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(root string)
+		dirs   []string
+	}{
+		{"original not reported", func(root string) {
+			os.Link(root+"/a/x", root+"/b/y")
+		}, []string{"b"}},
+		{"original reported too", func(root string) {
+			os.Link(root+"/a/x", root+"/b/y")
+		}, []string{"a", "b"}},
+		{"several new links", func(root string) {
+			os.Link(root+"/a/x", root+"/b/y")
+			os.Link(root+"/a/x", root+"/c/y")
+			os.Link(root+"/b/z", root+"/c/z")
+		}, []string{"b", "c"}},
+		{"in a new directory", func(root string) {
+			os.MkdirAll(root+"/new/deep", 0o755)
+			os.Link(root+"/a/x", root+"/new/deep/y")
+		}, []string{""}},
+		{"outside the scanned folder", func(root string) {
+			os.Link(filepath.Dir(root)+"/outside", root+"/b/y")
+		}, []string{"b"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := filepath.Join(fixture(t), "root")
+			write(t, filepath.Dir(root)+"/outside", 5000)
+			write(t, root+"/a/x", 5000)
+			write(t, root+"/a/same-size", 5000)
+			write(t, root+"/b/z", 90000)
+			write(t, root+"/b/sub/w", 100)
+			write(t, root+"/c/keep", 100)
+			tree := mustScan(t, root)
+			tc.mutate(root)
+			var changes []Change
+			for _, d := range tc.dirs {
+				changes = append(changes, Change{Path: filepath.Join(root, d)})
+			}
+			for range 2 {
+				if err := Rescan(context.Background(), tree, changes, &Progress{}); err != nil {
+					t.Fatal(err)
+				}
+				sameTotals(t, tree, root)
+			}
+
+			// The original is now tracked, so removing the new path keeps the data.
+			os.RemoveAll(root + "/b")
+			if err := Rescan(context.Background(), tree, []Change{{Path: root}}, &Progress{}); err != nil {
+				t.Fatal(err)
+			}
+			if got, want := tree.Root.Size(), mustScan(t, root).Root.Size(); got != want {
+				t.Errorf("after removing b: %d bytes, want %d", got, want)
 			}
 		})
 	}

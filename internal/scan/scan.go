@@ -332,7 +332,7 @@ func (s *scanner) list(j job, a *arena, scratch []*Node) ([]job, []*Node) {
 			}
 		} else {
 			files++
-			if e.nlink <= 1 || s.links.add(e.ino, e.size, child) {
+			if e.nlink <= 1 || s.links.add(e.ino, e.size, e.nlink, child) {
 				if e.size != 0 {
 					child.size.Store(e.size)
 					bytes += e.size

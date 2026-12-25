@@ -190,7 +190,7 @@ func Load(r io.Reader) (*Tree, uint64, error) {
 			if !ok {
 				return nil, errCorrupt
 			}
-			if t.links.add(ino, int64(v), n) {
+			if t.links.add(ino, int64(v), 0, n) {
 				n.size.Store(int64(v))
 			}
 			return n, nil

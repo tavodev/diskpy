@@ -48,6 +48,8 @@ func Rescan(ctx context.Context, t *Tree, changes []Change, p *Progress) error {
 		return ctx.Err()
 	}
 	s := newScanner(ctx, p, uint64(info.Sys().(*syscall.Stat_t).Dev), t)
+	t.links.fresh = map[uint64]uint32{}
+	defer func() { t.links.fresh = nil }()
 	lookups := make(directoryLookups)
 	dirs := s.updateFiles(root, changes, lookups)
 
@@ -108,6 +110,10 @@ func Rescan(ctx context.Context, t *Tree, changes []Change, p *Progress) error {
 		}
 	}
 	s.run(jobs)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	t.links.adopt(ctx, root, s.dev)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -390,7 +396,7 @@ func (s *scanner) relist(dir *Node, path string, a *arena) []job {
 			return
 		}
 		files++
-		if e.nlink > 1 && !s.links.add(e.ino, e.size, child) {
+		if e.nlink > 1 && !s.links.add(e.ino, e.size, e.nlink, child) {
 			return
 		}
 		if e.size != 0 {
