@@ -376,12 +376,14 @@ func (u *ui) showMenu(n *scan.Node, pos fyne.Position) {
 	open.Icon = theme.FileApplicationIcon()
 	copyPath := fyne.NewMenuItem("Copiar ruta", func() { u.copyPath(path) })
 	copyPath.Icon = theme.ContentCopyIcon()
+	space := fyne.NewMenuItem("Calcular espacio real", func() { u.showSpace(n) })
+	space.Icon = theme.StorageIcon()
 	trash := fyne.NewMenuItem("Mover a la Papelera…", func() { u.confirmTrash(n) })
 	trash.Icon = theme.DeleteIcon()
 	// While a scan runs the tree belongs to it; and the root has no parent to
 	// be removed from.
 	trash.Disabled = u.scanning || u.rootNode == nil || n.Parent == nil
-	menu := fyne.NewMenu("", reveal, open, copyPath, fyne.NewMenuItemSeparator(), trash)
+	menu := fyne.NewMenu("", reveal, open, copyPath, space, fyne.NewMenuItemSeparator(), trash)
 	if u.views.list.Visible() && n.Parent != nil {
 		goTo := fyne.NewMenuItem("Ir a su carpeta", func() { u.showInFolder(n) })
 		goTo.Icon = theme.FolderOpenIcon()
@@ -431,28 +433,64 @@ func (u *ui) confirmTrash(nodes ...*scan.Node) {
 	}, u.win)
 	confirm.Resize(fyne.NewSize(480, 0)) // as tall as it needs
 	confirm.Show()
+	u.measure(ctx, freed, whenTrashed, size, paths...)
+}
+
+// showSpace tells how much space deleting n would really free, as the size in
+// the list counts every APFS clone in full.
+func (u *ui) showSpace(n *scan.Node) {
+	size := n.Size()
+	msg := widget.NewLabel(fmt.Sprintf("«%s»\nLa lista muestra %s.", n.Name, humanSize(size)))
+	msg.Alignment = fyne.TextAlignCenter
+	msg.Wrapping = fyne.TextWrapWord
+	freed := widget.NewLabel("Calculando el espacio real…\n")
+	freed.Alignment = fyne.TextAlignCenter
+	ctx, cancel := context.WithCancel(context.Background())
+	d := dialog.NewCustom("Espacio real", "Cerrar", container.NewVBox(msg, freed), u.win)
+	d.SetOnClosed(cancel)
+	d.Resize(fyne.NewSize(480, 0)) // as tall as it needs
+	d.Show()
+	u.measure(ctx, freed, ifDeleted, size, n.Path())
+}
+
+// measure works out what deleting paths frees, off the UI thread, and puts it in
+// label unless ctx is cancelled first. shown is their size in the list.
+func (u *ui) measure(ctx context.Context, label *widget.Label, w wording, shown int64, paths ...string) {
 	u.async(func() {
-		free, err := scan.Freeable(ctx, paths...)
+		space, err := scan.Measure(ctx, paths...)
 		fyne.Do(func() {
 			if ctx.Err() == nil {
-				freed.SetText(freedText(size, free, err))
+				label.SetText(freedText(w, shown, space, err))
 			}
 		})
 	})
 }
 
-// freedText tells how much of an entry that takes up size emptying the Trash
-// can free. It always has two lines, so the dialog keeps its size.
-func freedText(size, free int64, err error) string {
+// wording is how freedText refers to deleting something.
+type wording struct{ frees, freesNothing string }
+
+var (
+	whenTrashed = wording{"Al vaciar la Papelera se liberarán hasta %s.", "Vaciar la Papelera no liberará espacio"}
+	ifDeleted   = wording{"Borrarlo liberaría hasta %s.", "Borrarlo no liberaría espacio"}
+)
+
+// freedText tells how much space deleting something frees, and why that isn't
+// the size shown. It always has two lines, so the dialog keeps its size.
+func freedText(w wording, shown int64, space scan.Space, err error) string {
+	frees := fmt.Sprintf(w.frees, humanSize(space.Free))
+	// Hard links can make the size in the list smaller, but never larger.
+	outdated := shown-space.Size > max(1<<20, shown/100)
 	switch {
 	case err != nil:
-		return "No se pudo calcular cuánto espacio se liberará.\n"
-	case free >= size:
-		return fmt.Sprintf("Al vaciar la Papelera se liberarán hasta %s.\n", humanSize(free))
-	case free == 0:
-		return "Vaciar la Papelera no liberará espacio:\notras copias comparten los mismos datos."
+		return "No se pudo calcular cuánto espacio se liberaría.\n"
+	case outdated:
+		return fmt.Sprintf("Cambió desde el escaneo: ahora ocupa %s.\n%s", humanSize(space.Size), frees)
+	case space.Free >= space.Size:
+		return frees + "\n"
+	case space.Free == 0:
+		return w.freesNothing + ":\notras copias comparten los mismos datos."
 	default:
-		return fmt.Sprintf("Al vaciar la Papelera se liberarán hasta %s.\nEl resto son datos compartidos entre copias.", humanSize(free))
+		return frees + "\nEl resto son datos compartidos entre copias."
 	}
 }
 

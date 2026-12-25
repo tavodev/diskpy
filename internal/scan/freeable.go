@@ -17,11 +17,16 @@ type sharing struct {
 	clones  uint32 // files with this cloneID, itself included; 0 if unknown
 }
 
-// Freeable reads the files and directories at paths and returns the most space
-// that deleting all of them can free. Unlike Node.Size, it counts blocks shared
-// by APFS clones once, and leaves out data that clones or hard links elsewhere
-// keep. No path may be inside another.
-func Freeable(ctx context.Context, paths ...string) (int64, error) {
+// Space is what some files and directories take up on disk.
+type Space struct {
+	Size int64 // counting every clone in full, like Node.Size
+	Free int64 // the most that deleting them can free
+}
+
+// Measure reads the files and directories at paths as they are now. Unlike
+// Size, Free counts blocks shared by APFS clones once, and leaves out data that
+// clones or hard links elsewhere keep. No path may be inside another.
+func Measure(ctx context.Context, paths ...string) (Space, error) {
 	w := &freeWalk{
 		slots:  make(chan struct{}, Workers-1),
 		links:  map[uint64]uint32{},
@@ -29,10 +34,10 @@ func Freeable(ctx context.Context, paths ...string) (int64, error) {
 	}
 	for _, path := range paths {
 		if err := w.root(ctx, path); err != nil {
-			return 0, err
+			return Space{}, err
 		}
 	}
-	return w.total(), ctx.Err()
+	return Space{Size: w.size, Free: w.total()}, ctx.Err()
 }
 
 type cloneGroup struct {
@@ -49,6 +54,7 @@ type freeWalk struct {
 	mu     sync.Mutex
 	links  map[uint64]uint32 // paths found to each hard-linked inode
 	groups map[uint64]*cloneGroup
+	size   int64 // of every file found
 	own    int64 // bytes only the files found use
 
 	// Files that share some blocks, with no telling with whom.
@@ -119,9 +125,14 @@ func (w *freeWalk) dir(path string) {
 func (w *freeWalk) add(e entry) {
 	if e.nlink > 1 {
 		w.links[e.ino]++
+		if w.links[e.ino] == 1 {
+			w.size += e.size
+		}
 		if w.links[e.ino] < e.nlink {
 			return // another path keeps the data, unless it turns up too
 		}
+	} else {
+		w.size += e.size
 	}
 	switch sh := e.sharing; {
 	case !sh.shared:

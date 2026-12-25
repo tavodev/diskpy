@@ -58,7 +58,7 @@ func overwrite(t *testing.T, path string, size int) {
 	}
 }
 
-func TestFreeable(t *testing.T) {
+func TestMeasure(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		setup func(t *testing.T, root string)
@@ -109,12 +109,16 @@ func TestFreeable(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
 			tc.setup(t, root)
-			got, err := Freeable(context.Background(), filepath.Join(root, tc.path))
+			got, err := Measure(context.Background(), filepath.Join(root, tc.path))
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got != tc.want {
-				t.Errorf("got %.2f MiB, want %.2f", float64(got)/mib, float64(tc.want)/mib)
+			if got.Free != tc.want {
+				t.Errorf("got %.2f MiB, want %.2f", float64(got.Free)/mib, float64(tc.want)/mib)
+			}
+			// Alone, a scan of the same path counts the same size.
+			if size := mustScan(t, filepath.Join(root, tc.path)).Root.Size(); got.Size != size {
+				t.Errorf("size %d, want %d as in a scan", got.Size, size)
 			}
 		})
 	}
@@ -132,7 +136,7 @@ func link(t *testing.T, from, to string) {
 
 // Compressed files keep their data in the resource fork, which APFS leaves out
 // of their private size.
-func TestFreeableCompressed(t *testing.T) {
+func TestMeasureCompressed(t *testing.T) {
 	root := t.TempDir()
 	text := bytes.Repeat([]byte("compressible "), mib/4)
 	if err := os.WriteFile(root+"/plain", text, 0o644); err != nil {
@@ -148,14 +152,14 @@ func TestFreeableCompressed(t *testing.T) {
 	if st.Flags&unix.UF_COMPRESSED == 0 {
 		t.Skip("the file system did not compress the file")
 	}
-	got, err := Freeable(context.Background(), root+"/packed")
-	if want := st.Blocks * 512; err != nil || got != want || want == 0 {
-		t.Errorf("got %d, %v; want %d", got, err, want)
+	got, err := Measure(context.Background(), root+"/packed")
+	if want := st.Blocks * 512; err != nil || got.Free != want || got.Size != want || want == 0 {
+		t.Errorf("got %+v, %v; want %d", got, err, want)
 	}
 }
 
 // Clones in separate folders share their data with each other.
-func TestFreeableSeveral(t *testing.T) {
+func TestMeasureSeveral(t *testing.T) {
 	root := t.TempDir()
 	data(t, root+"/a/x", 2*mib)
 	clone(t, root+"/a/x", root+"/b/x")
@@ -173,22 +177,22 @@ func TestFreeableSeveral(t *testing.T) {
 		for _, p := range tc.paths {
 			paths = append(paths, root+p)
 		}
-		if got, err := Freeable(context.Background(), paths...); err != nil || got != tc.want {
-			t.Errorf("%q: got %d, %v; want %d", tc.paths, got, err, tc.want)
+		if got, err := Measure(context.Background(), paths...); err != nil || got.Free != tc.want {
+			t.Errorf("%q: got %d, %v; want %d", tc.paths, got.Free, err, tc.want)
 		}
 	}
 }
 
-func TestFreeableErrors(t *testing.T) {
+func TestMeasureErrors(t *testing.T) {
 	root := t.TempDir()
 	write(t, root+"/x", 10)
-	if _, err := Freeable(context.Background(), root+"/missing"); !errors.Is(err, os.ErrNotExist) {
+	if _, err := Measure(context.Background(), root+"/missing"); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("missing file: %v", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	for _, path := range []string{root, root + "/x"} {
-		if _, err := Freeable(ctx, path); !errors.Is(err, context.Canceled) {
+		if _, err := Measure(ctx, path); !errors.Is(err, context.Canceled) {
 			t.Errorf("cancelled: %v", err)
 		}
 	}
