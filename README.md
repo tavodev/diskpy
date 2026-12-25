@@ -9,6 +9,10 @@ diskpy is a macOS disk usage analyzer built with Go and [Fyne](https://fyne.io).
 - Right-click an entry to show it in Finder, open it, copy its path, or move it to the Trash after confirming.
 - Reload previous results from a local cache. When the macOS FSEvents journal is available, diskpy refreshes the directories that changed.
 
+![Contents of a folder as a list and a treemap](docs/contents.png)
+
+![Folders that can be created again, grouped by kind](docs/regenerable.png)
+
 ## Build from source
 
 Requirements are macOS 13 Ventura or later, [Go 1.27.5](https://go.dev/dl/) or later, and the Xcode command line tools (`xcode-select --install`).
@@ -42,6 +46,23 @@ go run ./cmd/bench -n 3 /path/to/folder
 ```
 
 The integration tests need access to the local Trash and FSEvents history. For bug reports, include your macOS version, CPU architecture and steps to reproduce. Remove private paths and file names before posting logs or screenshots.
+
+### Releases
+
+Releases are built on a Mac with a **Developer ID Application** certificate. Save the credentials for notarization in the keychain once:
+
+```sh
+xcrun notarytool store-credentials diskpy --apple-id you@example.com --team-id TEAMID
+```
+
+Then tag the version, and build, sign and notarize it. `make publish` uploads the result to GitHub:
+
+```sh
+git tag v1.2.3 && git push origin v1.2.3
+export SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" NOTARY_PROFILE=diskpy
+make release
+make publish
+```
 
 ## License
 

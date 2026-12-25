@@ -505,7 +505,7 @@ func newRow(onOpen func(*scan.Node), onMenu func(*scan.Node, fyne.Position)) fyn
 	size.Alignment = fyne.TextAlignTrailing
 	name := widget.NewLabel("")
 	name.Truncation = fyne.TextTruncateEllipsis
-	right := container.NewHBox(container.NewGridWrap(fyne.NewSize(90, 30), size), container.NewGridWrap(fyne.NewSize(140, 30), bar))
+	right := container.NewHBox(container.NewGridWrap(fyne.NewSize(90, 30), size), container.NewGridWrap(fyne.NewSize(60, 30), bar))
 	r := &row{content: container.NewBorder(nil, nil, widget.NewIcon(nil), right, name), onOpen: onOpen, onMenu: onMenu}
 	r.ExtendBaseWidget(r)
 	return r
