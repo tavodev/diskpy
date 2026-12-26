@@ -10,6 +10,7 @@ import (
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
@@ -19,10 +20,16 @@ import (
 
 // What the list can show about the current folder, besides search results.
 const (
-	viewContents = "Contenido de la carpeta"
-	viewLargest  = "Archivos más grandes"
-	viewRegen    = "Carpetas regenerables"
-	viewChanges  = "Cambios desde otro día"
+	viewContents = "Contenido"
+	viewLargest  = "Grandes"
+	viewRegen    = "Regenerables"
+	viewChanges  = "Cambios"
+)
+
+// What sizes stand for.
+const (
+	measureSize = "Ocupa"
+	measureFree = "Libera"
 )
 
 const (
@@ -37,7 +44,8 @@ type result struct {
 	detail string // second line
 	value  string // size or change
 	isDir  bool
-	group  []*scan.Node // what a heading stands for, in viewRegen
+	tone   widget.Importance // of value
+	group  []*scan.Node      // what a heading stands for, in viewRegen
 }
 
 // request is what a view needs to compute its results, off the UI thread.
@@ -50,14 +58,14 @@ type request struct {
 	past   *scan.Past
 }
 
-// views is the part of the window above and in place of the folder's list.
+// views is the list side of the window, and the search.
 type views struct {
-	search  *widget.Entry
-	view    *widget.Select
-	day     *widget.Select  // only in viewChanges
-	byFree  *widget.Check   // only in viewContents
+	search  *widget.Entry // at the top of the window
+	view    *segmented
+	day     *widget.Select // only in viewChanges
+	measure *segmented
 	days    []time.Time     // options of day
-	side    *fyne.Container // holds all of these
+	side    *fyne.Container // holds all but search
 	list    *widget.List
 	hint    *widget.Label  // in place of an empty list
 	trash   *widget.Button // only in viewRegen
@@ -74,29 +82,43 @@ func (u *ui) buildViews() fyne.CanvasObject {
 	v.marked = map[*scan.Node]bool{}
 	v.search = widget.NewEntry()
 	v.search.SetPlaceHolder("Buscar por nombre")
+	v.search.SetIcon(theme.SearchIcon())
 	v.search.OnChanged = func(string) { u.showResults() }
-	v.view = widget.NewSelect([]string{viewContents, viewLargest, viewRegen, viewChanges}, nil)
-	v.view.Selected = viewContents
-	v.view.OnChanged = func(string) { u.showResults() }
+	v.view = newSegmented([]string{viewContents, viewLargest, viewRegen, viewChanges}, func(string) { u.showResults() })
 	v.day = widget.NewSelect(nil, nil)
 	v.day.OnChanged = func(string) { u.showResults() }
 	v.day.Hide()
-	v.byFree = widget.NewCheck("Medir por lo que se libera", func(bool) {
+	v.measure = newSegmented([]string{measureSize, measureFree}, func(string) {
 		if u.current != nil {
 			u.refreshView()
+			u.views.list.Refresh() // colors follow the order
 		}
 	})
+	u.title = widget.NewLabel("")
+	u.title.Importance = widget.LowImportance
+	u.title.Truncation = fyne.TextTruncateEllipsis
+	u.figure = widget.NewLabel("")
+	u.figure.SizeName = theme.SizeNameHeadingText
+	u.figure.TextStyle.Bold = true
+	u.shares = newShareBar()
 
 	v.list = widget.NewList(func() int { return len(v.results) }, u.newResultRow, u.updateResultRow)
+	v.list.HideSeparators = true
 	v.list.Hide()
 	v.hint = widget.NewLabel("")
 	v.hint.Alignment = fyne.TextAlignCenter
 	v.hint.Wrapping = fyne.TextWrapWord
 	v.hint.Hide()
 	v.trash = widget.NewButtonWithIcon("", theme.DeleteIcon(), func() { u.confirmTrash(u.markedNodes()...) })
+	v.trash.Importance = widget.HighImportance
 	v.trash.Hide()
 
-	top := container.NewVBox(v.search, v.view, v.day, v.byFree)
+	total := container.NewBorder(nil, nil, nil, centered(v.measure),
+		container.New(layout.NewCustomPaddedVBoxLayout(-2*theme.InnerPadding()+2), u.title, u.figure))
+	inset := func(o fyne.CanvasObject) fyne.CanvasObject {
+		return container.New(layout.NewCustomPaddedLayout(0, 0, 8, 8), o)
+	}
+	top := container.New(layout.NewCustomPaddedVBoxLayout(8), container.New(layout.NewCustomPaddedLayout(0, 0, 0, 8), total), inset(u.shares), inset(v.view), v.day)
 	v.side = container.NewBorder(top, v.trash, nil, nil, container.NewStack(u.list, v.list, container.NewVBox(v.hint)))
 	return v.side
 }
@@ -112,7 +134,6 @@ func (u *ui) showResults() {
 	search := strings.TrimSpace(v.search.Text)
 	view := v.view.Selected
 	setVisible(v.day, view == viewChanges && search == "")
-	setVisible(v.byFree, view == viewContents && search == "")
 	if view == viewContents && search == "" {
 		v.results = nil
 		clear(v.marked)
@@ -269,6 +290,7 @@ func (r request) changes(past *scan.Past) []result {
 		name:   "Total de la carpeta",
 		detail: "Desde el " + formatDay(past.Taken) + past.Taken.Format(" a las 15:04"),
 		value:  signedSize(r.dir.Size() - past.Then(r.dir)),
+		tone:   changeTone(r.dir.Size() - past.Then(r.dir)),
 	}}
 	for _, d := range diffs {
 		detail := "Antes " + humanSize(d.Then)
@@ -278,9 +300,20 @@ func (r request) changes(past *scan.Past) []result {
 		case d.Then == 0:
 			detail = "Antes no estaba o era menor de 1 MB"
 		}
-		results = append(results, result{node: d.Node, name: d.Name, detail: detail, value: signedSize(d.Delta()), isDir: d.IsDir})
+		results = append(results, result{node: d.Node, name: d.Name, detail: detail, value: signedSize(d.Delta()), isDir: d.IsDir, tone: changeTone(d.Delta())})
 	}
 	return results
+}
+
+func changeTone(delta int64) widget.Importance {
+	switch {
+	case delta > 0:
+		return widget.WarningImportance
+	case delta < 0:
+		return widget.SuccessImportance
+	default:
+		return widget.MediumImportance
+	}
 }
 
 func signedSize(b int64) string {
@@ -377,7 +410,7 @@ func (u *ui) updateMarked() {
 	if free := u.rootNode.FreeTogether(nodes...); worthTelling(size, free) {
 		figure = "libera " + humanSize(free)
 	}
-	v.trash.SetText(fmt.Sprintf("Mover %s… (%s)", plural(len(nodes), "carpeta", "carpetas"), figure))
+	v.trash.SetText(fmt.Sprintf("Mover %s a la Papelera… (%s)", plural(len(nodes), "carpeta", "carpetas"), figure))
 	v.trash.Enable()
 }
 
@@ -390,15 +423,12 @@ type resultRow struct {
 
 func (u *ui) newResultRow() fyne.CanvasObject {
 	r := &resultRow{check: widget.NewCheck("", nil)}
-	r.build(r.check, nil)
-	r.onOpen = func(*scan.Node) { u.openResult(r.result) }
-	r.onMenu = u.showMenu
+	r.build(r.check)
+	r.onOpen = func() { u.openResult(r.result) }
+	r.onMenu, r.onHover = u.showMenu, u.hover
 	r.ExtendBaseWidget(r)
 	return r
 }
-
-// Tapped also covers headings, which have no node.
-func (r *resultRow) Tapped(*fyne.PointEvent) { r.onOpen(r.node) }
 
 func (u *ui) updateResultRow(id widget.ListItemID, o fyne.CanvasObject) {
 	res := u.views.results[id]
@@ -410,13 +440,14 @@ func (u *ui) updateResultRow(id widget.ListItemID, o fyne.CanvasObject) {
 	r.check.SetChecked(u.isMarked(res))
 	r.check.OnChanged = func(on bool) { u.mark(res, on) }
 	setVisible(r.check, u.views.trash.Visible())
-	setVisible(r.icon, !heading)
-	r.setIcon(res.isDir)
-	r.name.TextStyle.Bold = heading
+	setVisible(r.tileBox, !heading)
+	r.setIcon(res.isDir, u.colorOf(res.node))
 	r.value.TextStyle.Bold = heading
+	r.value.Importance = res.tone
 	r.name.SetText(res.name)
 	r.detail.SetText(res.detail)
 	r.value.SetText(res.value)
+	r.showHover()       // it may be another one now
 	r.content.Refresh() // the texts and icons shown change its layout
 }
 

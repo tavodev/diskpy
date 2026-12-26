@@ -154,6 +154,34 @@ func (r *treeReader) uvarint() (uint64, bool) {
 	return v, true
 }
 
+// LoadRoot returns the path of the folder that a tree written by Save is of,
+// without reading the rest.
+func LoadRoot(r io.Reader) (string, error) {
+	br := bufio.NewReader(r)
+	var head [len(magic) + 8 + 1]byte // up to the kind of the root
+	if _, err := io.ReadFull(br, head[:]); err != nil {
+		return "", err
+	}
+	if string(head[:len(magic)]) != magic {
+		return "", errCorrupt
+	}
+	size, err := binary.ReadUvarint(br)
+	if err != nil {
+		return "", err
+	}
+	if size > 1<<16 {
+		return "", errCorrupt
+	}
+	name := make([]byte, size)
+	if _, err := io.ReadFull(br, name); err != nil {
+		return "", err
+	}
+	if !filepath.IsAbs(string(name)) {
+		return "", errCorrupt
+	}
+	return string(name), nil
+}
+
 // Load reads a tree written by Save and returns it with its stamp.
 func Load(r io.Reader) (*Tree, uint64, error) {
 	br := bufio.NewReaderSize(r, 1<<20)

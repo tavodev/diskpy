@@ -21,6 +21,7 @@ import (
 
 	"github.com/tavodev/diskpy/internal/finder"
 	"github.com/tavodev/diskpy/internal/scan"
+	"github.com/tavodev/diskpy/internal/titlebar"
 )
 
 //go:embed packaging/Icon.png
@@ -40,16 +41,27 @@ type ui struct {
 	rootNode *scan.Tree // last complete tree for root
 	stamp    uint64     // FSEvents id rootNode is current as of
 
-	pathLabel *widget.Label
-	status    *widget.Label
-	activity  *widget.ProgressBarInfinite // shown while scanning
-	retry     *widget.Button              // full scan, offered when some entries could not be read
-	bottom    *fyne.Container             // status bar
-	list      *widget.List
-	back      *widget.Button
-	tree      *Treemap
-	views     views
-	summary   string
+	order     map[*scan.Node]int // position of every one of items
+	showEmpty bool               // list the entries that take up nothing
+	hovered   *scan.Node         // the one of items under the pointer, in the list or the map
+
+	diskName string
+	path     string          // folder shown
+	crumbs   *fyne.Container // the way to path
+	run      *widget.Button
+	status   *widget.Label
+	activity *widget.ProgressBarInfinite // shown while scanning
+	retry    *widget.Button              // full scan, offered when some entries could not be read
+	bottom   *fyne.Container             // status bar
+	title    *widget.Label               // what figure is
+	figure   *widget.Label
+	shares   *shareBar
+	list     *widget.List
+	back     *widget.Button
+	tree     *Treemap
+	welcome  *widget.Label // in place of the map before the first scan
+	views    views
+	summary  string
 
 	// Replaced in tests.
 	async     func(func())       // runs a function off the UI thread
@@ -59,8 +71,12 @@ type ui struct {
 func main() {
 	a := app.NewWithID("dev.tavo.diskpy")
 	a.SetIcon(fyne.NewStaticResource("Icon.png", icon))
+	a.Settings().SetTheme(appTheme{})
 	w := a.NewWindow("diskpy")
-	w.Resize(fyne.NewSize(900, 650))
+	w.Resize(fyne.NewSize(1180, 760))
+	blend := func() { titlebar.Blend(w, theme.Color(theme.ColorNameBackground)) }
+	a.Lifecycle().SetOnStarted(blend)
+	a.Settings().AddListener(func(fyne.Settings) { blend() }) // macOS can turn dark or light
 
 	root, _ := os.UserHomeDir()
 	if last := a.Preferences().String(lastRootKey); last != "" {
@@ -83,57 +99,100 @@ func main() {
 }
 
 func (u *ui) build() fyne.CanvasObject {
-	u.pathLabel = widget.NewLabel("")
-	u.pathLabel.Truncation = fyne.TextTruncateEllipsis
-	u.status = widget.NewLabel("Elige una carpeta y pulsa Escanear")
+	u.diskName, _ = findVolumes()
+	u.crumbs = container.NewStack()
+	u.status = widget.NewLabel("")
+	u.status.Truncation = fyne.TextTruncateEllipsis
 
 	u.back = widget.NewButtonWithIcon("", theme.NavigateBackIcon(), u.goUp)
+	u.back.Importance = widget.LowImportance
 	u.back.Disable()
-	copyPath := widget.NewButtonWithIcon("", theme.ContentCopyIcon(), func() { u.copyPath(u.pathLabel.Text) })
-	disk := widget.NewButtonWithIcon("Disco", theme.StorageIcon(), func() { u.startScan("/") })
-	pick := widget.NewButtonWithIcon("Carpeta", theme.FolderOpenIcon(), u.pickFolder)
-	run := widget.NewButtonWithIcon("Escanear", theme.ViewRefreshIcon(), func() { u.startScan(u.root) })
-	run.Importance = widget.HighImportance
-	full := widget.NewButton("Escaneo completo", u.fullScan)
+	copyPath := widget.NewButtonWithIcon("", theme.ContentCopyIcon(), func() { u.copyPath(u.path) })
+	copyPath.Importance = widget.LowImportance
+	pick := widget.NewButton("Abrir carpeta…", u.pickFolder)
+	u.run = widget.NewButtonWithIcon("Escanear", theme.ViewRefreshIcon(), func() { u.startScan(u.root) })
+	u.run.Importance = widget.HighImportance
+	var options *widget.Button
+	options = widget.NewButtonWithIcon("", theme.MenuDropDownIcon(), func() { u.showScanMenu(options) })
+	options.Importance = widget.HighImportance
 	u.retry = widget.NewButton("Escaneo completo", u.fullScan)
 	u.retry.Hide()
 
-	u.list = widget.NewList(u.rowCount, func() fyne.CanvasObject { return newRow(u.open, u.showMenu) }, u.updateRow)
+	u.list = widget.NewList(u.rowCount, u.newRow, u.updateRow)
+	u.list.HideSeparators = true
 
 	u.tree = NewTreemap()
 	u.tree.Entries = u.entries
 	u.tree.OnOpen = u.navigate
 	u.tree.OnHover = u.hover
 	u.tree.OnMenu = u.showMenu
+	u.welcome = widget.NewLabel("Escanea esta carpeta, o abre otra, para ver qué ocupa espacio.")
+	u.welcome.Importance = widget.LowImportance
 
-	split := container.NewHSplit(u.buildViews(), u.tree)
-	split.Offset = 0.35
-
-	top := container.NewBorder(nil, nil, u.back, container.NewHBox(copyPath, disk, pick, full, run), u.pathLabel)
+	side := u.buildViews() // which also makes the search
+	search := container.NewGridWrap(fyne.NewSize(230, u.views.search.MinSize().Height), u.views.search)
+	scan := container.New(layout.NewCustomPaddedHBoxLayout(2), wide(u.run, 124), options)
+	top := container.NewBorder(nil, nil, u.back,
+		container.New(layout.NewCustomPaddedHBoxLayout(8), copyPath, search, wide(pick, 128), scan), u.crumbs)
 	u.activity = widget.NewProgressBarInfinite()
 	u.activity.Stop()
 	u.activity.Hide()
 	// Never shown at the same time, so they share the corner.
 	corner := container.NewStack(container.NewCenter(container.NewGridWrap(fyne.NewSize(120, 6), u.activity)), u.retry)
 	u.bottom = container.NewBorder(nil, nil, nil, corner, u.status)
-	return container.NewBorder(top, u.bottom, nil, nil, split)
+	panes := newPanes(newCard(12, side), newCard(8, container.NewStack(u.tree, container.NewCenter(u.welcome))), 380)
+	return container.New(layout.NewCustomPaddedLayout(4, 6, 12, 12),
+		container.NewBorder(container.New(layout.NewCustomPaddedLayout(0, 8, 0, 0), top), u.bottom, nil, nil, panes))
 }
 
+// wide gives a button a width that its text doesn't change.
+func wide(b *widget.Button, width float32) fyne.CanvasObject {
+	return container.NewGridWrap(fyne.NewSize(width, b.MinSize().Height), b)
+}
+
+// showScanMenu offers less common ways to scan, below the button b.
+func (u *ui) showScanMenu(b fyne.CanvasObject) {
+	full := fyne.NewMenuItem("Escaneo completo", u.fullScan)
+	full.Icon = theme.ViewRefreshIcon()
+	disk := fyne.NewMenuItem("Escanear todo el disco", func() { u.startScan("/") })
+	disk.Icon = theme.StorageIcon()
+	menu := widget.NewPopUpMenu(fyne.NewMenu("", full, disk), u.win.Canvas())
+	menu.ShowAtRelativePosition(fyne.NewPos(b.Size().Width-menu.MinSize().Width, b.Size().Height+4), b)
+}
+
+// showPath shows the way to the current folder.
 func (u *ui) showPath() {
+	path := u.root
 	if u.current != nil {
-		u.pathLabel.SetText(u.current.Path())
-	} else {
-		u.pathLabel.SetText(u.root)
+		path = u.current.Path()
 	}
+	if path == u.path {
+		return
+	}
+	u.path = path
+	u.crumbs.Objects = []fyne.CanvasObject{newCrumbs(u.diskName, path, func(dir, _ string) { u.goTo(dir) })}
+	u.crumbs.Refresh()
+}
+
+// goTo shows a folder on the way to the current one. Above the scanned folder,
+// it scans that.
+func (u *ui) goTo(dir string) {
+	for n := u.current; n != nil; n = n.Parent {
+		if n.Path() == dir {
+			u.navigate(n)
+			return
+		}
+	}
+	u.startScan(dir)
 }
 
 func (u *ui) pickFolder() {
-	dialog.ShowFolderOpen(func(uri fyne.ListableURI, err error) {
-		if err != nil || uri == nil {
-			return
+	showPicker(u.win, u.root, u.async, func(dir string) map[string]int64 {
+		if u.rootNode == nil {
+			return nil
 		}
-		u.startScan(uri.Path())
-	}, u.win)
+		return u.rootNode.FolderSizes(dir)
+	}, u.startScan)
 }
 
 // startScan shows the most recent tree for dir at once, from memory or the
@@ -292,6 +351,8 @@ func (u *ui) scan(dir string, full bool) {
 
 func (u *ui) setScanning(on bool) {
 	u.scanning = on
+	setEnabled(u.run, !on)
+	u.showRun()
 	if on {
 		u.activity.Show()
 		u.activity.Start()
@@ -313,12 +374,14 @@ func (u *ui) offerRetry() {
 }
 
 func (u *ui) clearView() {
-	u.current, u.items, u.total = nil, nil, 0
+	u.current, u.items, u.total, u.order, u.hovered = nil, nil, 0, nil, nil
 	u.back.Disable()
 	u.list.UnselectAll()
 	u.list.Refresh()
+	u.tree.Highlight(nil)
 	u.tree.SetNode(nil, nil, 0)
 	u.showPath()
+	u.showTotal()
 }
 
 func (u *ui) open(n *scan.Node) {
@@ -340,7 +403,11 @@ func (u *ui) goUp() {
 }
 
 func (u *ui) navigate(n *scan.Node) {
+	if n != u.current {
+		u.showEmpty = false
+	}
 	u.current = n
+	u.highlight(nil)
 	if n.Parent != nil || n.Name != "/" {
 		u.back.Enable()
 	} else {
@@ -355,11 +422,71 @@ func (u *ui) navigate(n *scan.Node) {
 // refreshView re-reads the current node, which grows while a scan runs.
 func (u *ui) refreshView() {
 	u.items, u.total = u.entries(u.current)
+	u.order = make(map[*scan.Node]int, len(u.items))
+	for i, e := range u.items {
+		u.order[e.Node] = i
+	}
+	u.showTotal()
 	u.list.Refresh()
 	u.tree.SetNode(u.current, u.items, u.total)
 }
 
+// showTotal puts what the folder takes up at the top of the list side.
+func (u *ui) showTotal() {
+	u.showRun()
+	if u.current == nil {
+		u.title.SetText("Ocupado")
+		u.figure.SetText("—")
+		u.shares.parts = nil
+		u.shares.Refresh()
+		return
+	}
+	name := u.current.Name
+	if u.current.Parent == nil {
+		name = diskOrBase(u.diskName, name)
+	}
+	title := "Ocupado en " + name
+	if u.byFree() {
+		title = "Se liberaría de " + name
+	}
+	u.title.SetText(title)
+	u.figure.SetText(humanSize(u.total))
+	u.shares.parts = u.shares.parts[:0]
+	for i, e := range u.items {
+		if e.Size <= 0 || u.total <= 0 || i >= 100 { // too thin to be drawn anyway
+			break
+		}
+		u.shares.parts = append(u.shares.parts, share{float64(e.Size) / float64(u.total), entryColor(i)})
+	}
+	u.shares.Refresh()
+}
+
+// showRun says what the main button does, and what to do if there is nothing yet.
+func (u *ui) showRun() {
+	setVisible(u.welcome, u.current == nil && !u.scanning)
+	text := "Actualizar"
+	switch {
+	case u.scanning:
+		text = "Escaneando"
+	case u.current == nil:
+		text = "Escanear"
+	}
+	u.run.SetText(text)
+}
+
+// highlight makes an entry of the folder stand out in the list and in the map.
+func (u *ui) highlight(n *scan.Node) {
+	if n == u.hovered {
+		return
+	}
+	u.hovered = n
+	u.tree.Highlight(n)
+	u.list.Refresh()
+}
+
+// hover tells about what is under the pointer, or nil if nothing is.
 func (u *ui) hover(n *scan.Node) {
+	u.highlight(u.topLevel(n))
 	if n == nil {
 		u.status.SetText(u.summary)
 		return
@@ -514,105 +641,6 @@ func inTree(n *scan.Node, t *scan.Tree) bool {
 	return n == t.Root
 }
 
-func (u *ui) rowCount() int {
-	return len(u.items)
-}
-
-// row is a list entry that opens its node on click and offers a context menu
-// on right click. Being tappable itself, it receives both kinds of click, so
-// the list's own selection never sees them.
-type row struct {
-	widget.BaseWidget
-	content *fyne.Container
-	node    *scan.Node
-	onOpen  func(*scan.Node)
-	onMenu  func(*scan.Node, fyne.Position)
-
-	icon         *widget.Icon
-	name, detail *widget.Label // detail is a second, smaller line
-	value        *widget.Label
-}
-
-func (r *row) CreateRenderer() fyne.WidgetRenderer {
-	return widget.NewSimpleRenderer(r.content)
-}
-
-func (r *row) Tapped(*fyne.PointEvent) {
-	if r.node != nil {
-		r.onOpen(r.node)
-	}
-}
-
-func (r *row) TappedSecondary(ev *fyne.PointEvent) {
-	if r.node != nil {
-		r.onMenu(r.node, ev.AbsolutePosition)
-	}
-}
-
-// build lays the row out between two other objects, which may be nil.
-func (r *row) build(left, right fyne.CanvasObject) {
-	r.icon = widget.NewIcon(theme.FileIcon())
-	r.name = widget.NewLabel("")
-	r.name.Truncation = fyne.TextTruncateEllipsis
-	r.detail = widget.NewLabel("")
-	r.detail.Truncation = fyne.TextTruncateEllipsis
-	r.detail.SizeName = theme.SizeNameCaptionText
-	r.value = widget.NewLabel("")
-	r.value.Alignment = fyne.TextAlignTrailing
-	ends := func(objs ...fyne.CanvasObject) fyne.CanvasObject {
-		return container.NewHBox(slices.DeleteFunc(objs, func(o fyne.CanvasObject) bool { return o == nil })...)
-	}
-	text := container.New(layout.NewCustomPaddedVBoxLayout(-2*theme.InnerPadding()), r.name, r.detail)
-	r.content = container.NewBorder(nil, nil, ends(left, r.icon), ends(r.value, right), text)
-}
-
-func (r *row) setIcon(isDir bool) {
-	if isDir {
-		r.icon.SetResource(theme.FolderIcon())
-	} else {
-		r.icon.SetResource(theme.FileIcon())
-	}
-}
-
-// contentsRow is a row of the folder's contents, with a bar for its share.
-type contentsRow struct {
-	row
-	bar *widget.ProgressBar
-}
-
-func newRow(onOpen func(*scan.Node), onMenu func(*scan.Node, fyne.Position)) fyne.CanvasObject {
-	r := &contentsRow{bar: widget.NewProgressBar()}
-	r.bar.TextFormatter = func() string { return "" }
-	r.build(nil, container.NewCenter(container.NewGridWrap(fyne.NewSize(60, 30), r.bar)))
-	r.onOpen, r.onMenu = onOpen, onMenu
-	r.ExtendBaseWidget(r)
-	return r
-}
-
-func (u *ui) updateRow(id widget.ListItemID, o fyne.CanvasObject) {
-	entry := u.items[id]
-	n := entry.Node
-	r := o.(*contentsRow)
-	r.node = n
-	r.name.SetText(n.Name)
-	r.setIcon(n.IsDir)
-	r.value.SetText(humanSize(entry.Size))
-	detail := ""
-	if free, differs := u.freed(n); differs {
-		detail = "Libera " + humanSize(free)
-		if u.byFree() {
-			detail = "Ocupa " + humanSize(n.Size())
-		}
-	}
-	r.detail.SetText(detail)
-	if u.total > 0 {
-		r.bar.SetValue(min(1, float64(entry.Size)/float64(u.total)))
-	} else {
-		r.bar.SetValue(0)
-	}
-	r.content.Refresh() // the width of the value changes its layout
-}
-
 // freed returns what deleting n would free, and whether that is worth telling
 // apart from its size. It isn't known while a scan runs.
 func (u *ui) freed(n *scan.Node) (free int64, differs bool) {
@@ -632,7 +660,7 @@ func freedFrom(t *scan.Tree, n *scan.Node) (free int64, differs bool) {
 func worthTelling(size, free int64) bool { return size-free >= max(1<<20, size/100) }
 
 // byFree reports whether entries are measured by what they free.
-func (u *ui) byFree() bool { return u.views.byFree.Checked && u.rootNode != nil }
+func (u *ui) byFree() bool { return u.views.measure.Selected == measureFree && u.rootNode != nil }
 
 // entries returns what is in n, largest first, measured as chosen.
 func (u *ui) entries(n *scan.Node) ([]scan.SizedNode, int64) {

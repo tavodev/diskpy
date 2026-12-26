@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/tavodev/diskpy/internal/scan"
@@ -71,6 +72,43 @@ func touchCache(root string, now time.Time) {
 	if path, err := cachePath(root); err == nil {
 		os.Chtimes(path, now, now)
 	}
+}
+
+// scanned is a folder with a cached tree.
+type scanned struct {
+	root string
+	at   time.Time // last scan
+}
+
+// recentScans returns the folders with a cached tree that still exist, the last
+// one scanned first.
+func recentScans() []scanned {
+	path, err := cachePath("/")
+	if err != nil {
+		return nil
+	}
+	paths, _ := filepath.Glob(filepath.Join(filepath.Dir(path), "*"+treeExt))
+	var scans []scanned
+	for _, path := range paths {
+		f, err := os.Open(path)
+		if err != nil {
+			continue
+		}
+		root, err := scan.LoadRoot(f)
+		info, serr := f.Stat() // touchCache keeps its time up to date
+		f.Close()
+		if err != nil || serr != nil || !isDir(root) {
+			continue
+		}
+		scans = append(scans, scanned{root, info.ModTime()})
+	}
+	slices.SortFunc(scans, func(a, b scanned) int { return b.at.Compare(a.at) })
+	return scans
+}
+
+func isDir(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.IsDir()
 }
 
 // writeCache writes to a temp file and renames it, so readers never see a

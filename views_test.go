@@ -21,7 +21,7 @@ import (
 func newTestUI(t *testing.T, files map[string]int) *ui {
 	t.Helper()
 	useTempCache(t)
-	test.NewTempApp(t)
+	test.NewTempApp(t).Settings().SetTheme(appTheme{})
 	root := filepath.Join(tempRoot(t), "root")
 	for path, size := range files {
 		write(t, filepath.Join(root, path), size)
@@ -65,7 +65,7 @@ func checkLayout(t *testing.T, u *ui, when string) {
 	t.Helper()
 	v := &u.views
 	bottom := float32(0)
-	for _, o := range []fyne.CanvasObject{v.search, v.view, v.day, v.byFree, u.list, v.list, v.trash} {
+	for _, o := range []fyne.CanvasObject{v.measure, v.view, v.day, u.list, v.list, v.trash} {
 		if !o.Visible() {
 			continue
 		}
@@ -269,27 +269,27 @@ func TestRealSpace(t *testing.T) {
 		t.Helper()
 		for i, e := range u.items {
 			if e.Node.Name == name {
-				r := newRow(u.open, u.showMenu)
+				r := u.newRow().(*row)
 				u.updateRow(i, r)
-				return r.(*contentsRow).value.Text, r.(*contentsRow).detail.Text
+				return r.value.Text, r.detail.Text
 			}
 		}
 		t.Fatalf("no row for %s", name)
 		return "", ""
 	}
 	const size = "12.0 MB"
-	if value, detail := rowOf("copies"); value != size || detail != "Libera 4.0 MB" {
+	if value, detail := rowOf("copies"); value != size || !strings.HasSuffix(detail, " % · libera 4.0 MB") {
 		t.Errorf("copies: %q, %q", value, detail)
 	}
-	if value, detail := rowOf("plain"); value != "6.0 MB" || detail != "" {
+	if value, detail := rowOf("plain"); value != "6.0 MB" || !strings.HasSuffix(detail, " %") {
 		t.Errorf("plain: %q, %q", value, detail)
 	}
 	if u.items[0].Node != copies {
 		t.Errorf("first is %s, want the largest", u.items[0].Node.Name)
 	}
 
-	u.views.byFree.SetChecked(true)
-	if value, detail := rowOf("copies"); value != "4.0 MB" || detail != "Ocupa "+size {
+	u.views.measure.SetSelected(measureFree)
+	if value, detail := rowOf("copies"); value != "4.0 MB" || !strings.HasSuffix(detail, " % · ocupa "+size) {
 		t.Errorf("copies by what it frees: %q, %q", value, detail)
 	}
 	if u.items[0].Node.Name != "plain" || u.tree.children[0].Node.Name != "plain" {
@@ -299,7 +299,7 @@ func TestRealSpace(t *testing.T) {
 	u.choose(viewRegen)
 	checkShown(t, u, "regenerable", "Dependencias de Node.js | Libera 0 B · 1 carpeta | 3.0 MB", "node_modules | Libera 0 B · p | 3.0 MB")
 	u.openResult(u.views.results[0])
-	if got, want := u.views.trash.Text, "Mover 1 carpeta… (libera 0 B)"; got != want {
+	if got, want := u.views.trash.Text, "Mover 1 carpeta a la Papelera… (libera 0 B)"; got != want {
 		t.Errorf("button says %q, want %q", got, want)
 	}
 
@@ -307,7 +307,7 @@ func TestRealSpace(t *testing.T) {
 	u.choose(viewContents)
 	u.rootNode = nil
 	u.refreshView()
-	if value, detail := rowOf("copies"); value != size || detail != "" {
+	if value, detail := rowOf("copies"); value != size || strings.Contains(detail, "libera") {
 		t.Errorf("while scanning: %q, %q", value, detail)
 	}
 }

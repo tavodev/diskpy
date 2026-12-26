@@ -90,7 +90,7 @@ func (d Difference) Delta() int64 { return d.Now - d.Then }
 // its old name and as new under the other.
 func (p *Past) Compare(dir *Node) []Difference {
 	then := map[string]PastEntry{}
-	if e := p.at(dir); e != nil {
+	if e := p.at(dir.Path()); e != nil {
 		for _, c := range e.Children {
 			then[c.Name] = c
 		}
@@ -116,28 +116,24 @@ func (p *Past) Compare(dir *Node) []Difference {
 
 // Then returns the size of the directory dir when p was taken, 0 if unknown.
 func (p *Past) Then(dir *Node) int64 {
-	if e := p.at(dir); e != nil {
+	if e := p.at(dir.Path()); e != nil {
 		return e.Size
 	}
 	return 0
 }
 
-// at returns the entry for dir, or nil.
-func (p *Past) at(dir *Node) *PastEntry {
-	if dir.Parent == nil {
-		if dir.Name != p.Root {
-			return nil
-		}
-		return &p.Entry
-	}
-	parent := p.at(dir.Parent)
-	if parent == nil {
+// at returns the entry for a path, or nil.
+func (p *Past) at(path string) *PastEntry {
+	if !withinRoot(p.Root, path) {
 		return nil
 	}
-	for i := range parent.Children {
-		if parent.Children[i].Name == dir.Name {
-			return &parent.Children[i]
+	e := &p.Entry
+	for name := range pathNames(p.Root, path) {
+		i := slices.IndexFunc(e.Children, func(c PastEntry) bool { return c.Name == name })
+		if i < 0 {
+			return nil
 		}
+		e = &e.Children[i]
 	}
-	return nil
+	return e
 }
